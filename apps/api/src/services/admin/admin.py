@@ -5,6 +5,9 @@ Provides headless API operations using API token authentication.
 All functions require an APITokenUser and operate within the token's org scope.
 """
 
+import logging
+import os
+import re
 from datetime import datetime, timedelta
 from typing import List, Optional
 from uuid import uuid4
@@ -1313,6 +1316,40 @@ def _validate_magic_link_redirect(redirect_to: Optional[str]) -> Optional[str]:
     return value
 
 
+# VibeMind fork: one narrow exception to the impersonation rule, for magic links only.
+#
+# The VibeMind desktop app signs its owner into LearnHouse without a sign-in page. The owner's
+# account is an org Admin, which _check_token_can_impersonate refuses. The operator chose to allow
+# exactly one pair: this API token (by id) may issue a magic link for this account (by id).
+# Unset or empty = no exception, the rule applies as upstream. Never for a platform superadmin,
+# never for issue_user_token, never for another token or account. Such a link lives 60 seconds.
+# Values go into the server's environment only, never into this public repository.
+MAGIC_LINK_ADMIN_EXCEPTION_ENV = "LEARNHOUSE_MAGIC_LINK_ADMIN_AUSNAHME"
+_MAGIC_LINK_EXCEPTION_PAIR = re.compile(r"([1-9][0-9]{0,18}):([1-9][0-9]{0,18})")
+MAGIC_LINK_EXCEPTION_TTL = 60
+_exception_log = logging.getLogger("learnhouse.admin.magic_link_exception")
+
+
+def _magic_link_admin_exception(token_user: APITokenUser, user: User) -> bool:
+    """True only for the one configured (token id, user id) pair, an org token and a non-superadmin."""
+    raw = os.environ.get(MAGIC_LINK_ADMIN_EXCEPTION_ENV, "").strip()
+    if not raw:
+        return False
+    match = _MAGIC_LINK_EXCEPTION_PAIR.fullmatch(raw)
+    if match is None:
+        _exception_log.warning("%s is malformed and ignored", MAGIC_LINK_ADMIN_EXCEPTION_ENV)
+        return False
+    token_id, target_id = int(match.group(1)), int(match.group(2))
+    # type() and not isinstance(): only the plain org token class counts, no subclass.
+    if type(token_user) is not APITokenUser:
+        return False
+    if token_user.id != token_id or user.id != target_id:
+        return False
+    if user.is_superadmin:
+        return False
+    return True
+
+
 async def issue_magic_link(
     token_user: APITokenUser,
     user_id: int,
@@ -1336,7 +1373,15 @@ async def issue_magic_link(
     # magic-link route a way around the impersonation rules rather than a
     # variation on them. A token that may not mint a session for an Admin,
     # Maintainer or superadmin directly must not be able to mail itself one.
-    await _check_token_can_impersonate(user, token_user.org_id, db_session)
+    # VibeMind fork: the one configured pair skips this check (see _magic_link_admin_exception).
+    if _magic_link_admin_exception(token_user, user):
+        _exception_log.warning(
+            "magic link issued under %s: token_id=%s user_id=%s",
+            MAGIC_LINK_ADMIN_EXCEPTION_ENV, token_user.id, user.id,
+        )
+        ttl_seconds = MAGIC_LINK_EXCEPTION_TTL
+    else:
+        await _check_token_can_impersonate(user, token_user.org_id, db_session)
 
     safe_redirect = _validate_magic_link_redirect(redirect_to)
 
