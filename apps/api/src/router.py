@@ -11,6 +11,7 @@ from src.routers import plans
 from src.routers import usergroups
 from src.routers import dev, trail, users, auth, orgs, roles, search
 from src.routers import mfa as mfa_router_module
+from src.routers import vibemind_einstieg
 from src.routers import monitoring
 from src.routers import nudges as nudges_router_module
 from src.routers.learning import mount_local_learning_bootstrap
@@ -90,6 +91,8 @@ v1_router.include_router(
     ],
 )
 v1_router.include_router(auth.router, prefix="/auth", tags=["auth"])
+# Einstieg ueber die Anmeldung der VibeMind-App (nur mit LEARNHOUSE_VIBEMIND_EINSTIEG=an).
+v1_router.include_router(vibemind_einstieg.router, prefix="/auth/vibemind", tags=["auth"])
 mount_local_learning_bootstrap(v1_router)
 # Two-factor: enrollment/management plus the /auth/login/mfa challenge.
 v1_router.include_router(mfa_router_module.router, prefix="/auth", tags=["auth"])

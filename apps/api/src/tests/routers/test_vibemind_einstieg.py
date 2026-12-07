@@ -1,0 +1,410 @@
+"""Endpoint tests for GET /api/v1/auth/vibemind/einstieg (src/routers/vibemind_einstieg.py).
+
+Der Einstieg meldet einen Nutzer mit dem Ausweis der VibeMind-App bei LearnHouse an.
+Die Auskunft des Zugangsdienstes wird hier durch ein festes Ergebnis ersetzt.
+"""
+
+import base64
+import json
+import logging
+from datetime import datetime
+from unittest.mock import patch
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from src.core.events.database import get_db_session
+from src.db.organization_config import OrganizationConfig
+from src.db.organizations import Organization
+from src.db.roles import Role, RoleTypeEnum
+from src.db.user_mfa import UserMFA
+from src.db.user_organizations import UserOrganization
+from src.db.users import User
+from src.routers import vibemind_einstieg as einstieg_router
+from src.security.auth import JWT_COOKIE_NAME, JWT_REFRESH_COOKIE_NAME, decode_jwt
+from src.security.session_context import AMR_CLAIM, SORG_CLAIM
+from src.services.auth import vibemind_einstieg
+from src.services.auth.vibemind_einlass import Auskunft
+
+WEB_URL = "http://web.example.invalid:13000"
+PFAD = "/api/v1/auth/vibemind/einstieg"
+EMAIL = "ada@example.invalid"
+
+
+def _ausweis(sub: str = "m-1", email: str = EMAIL) -> str:
+    def teil(daten: dict) -> str:
+        roh = json.dumps(daten).encode("utf-8")
+        return base64.urlsafe_b64encode(roh).decode("ascii").rstrip("=")
+
+    return teil({"alg": "none"}) + "." + teil({"sub": sub, "email": email}) + ".sig"
+
+
+AUSWEIS = _ausweis()
+
+
+class _Einlass:
+    def __init__(self, auskunft: Auskunft):
+        self.auskunft = auskunft
+        self.fragen_mit: list = []
+
+    def fragen(self, wert, bereich):
+        self.fragen_mit.append((wert, bereich))
+        return self.auskunft
+
+
+@pytest.fixture(autouse=True)
+def einstellungen(monkeypatch):
+    monkeypatch.setenv("LEARNHOUSE_VIBEMIND_EINSTIEG", "an")
+    monkeypatch.setenv("LEARNHOUSE_VIBEMIND_ORG_SLUG", "acme")
+    monkeypatch.setenv("LEARNHOUSE_VIBEMIND_WEB_URL", WEB_URL)
+
+
+@pytest.fixture(autouse=True)
+def ohne_ratenbremse():
+    # check_login_rate_limit braucht Redis; hier immer erlaubt.
+    with patch.object(einstieg_router, "check_login_rate_limit", return_value=(True, 0)):
+        yield
+
+
+@pytest.fixture
+def einlass_mit(monkeypatch):
+    def setzen(auskunft: Auskunft) -> _Einlass:
+        falsch = _Einlass(auskunft)
+        monkeypatch.setattr(vibemind_einstieg, "einlass", lambda: falsch)
+        return falsch
+
+    return setzen
+
+
+@pytest.fixture
+def erlaubt(einlass_mit):
+    return einlass_mit(Auskunft("erlaubt", "member:m-1"))
+
+
+@pytest.fixture
+def app(db):
+    app = FastAPI()
+    app.include_router(einstieg_router.router, prefix="/api/v1/auth/vibemind")
+    app.dependency_overrides[get_db_session] = lambda: db
+    yield app
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture
+async def client(app):
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        yield c
+
+
+@pytest.fixture
+async def https_client(app):
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="https://test") as c:
+        yield c
+
+
+@pytest.fixture
+async def acme(db):
+    o = Organization(
+        id=7,
+        name="Acme",
+        slug="acme",
+        email="org@example.invalid",
+        org_uuid="org_acme",
+        creation_date=str(datetime.now()),
+        update_date=str(datetime.now()),
+    )
+    db.add(o)
+    await db.commit()
+    await db.refresh(o)
+    return o
+
+
+@pytest.fixture
+async def ada(db):
+    u = User(
+        id=31,
+        username="ada",
+        first_name="Ada",
+        last_name="Example",
+        email=EMAIL,
+        password="hashed_password",
+        user_uuid="user_ada",
+        email_verified=True,
+        creation_date=str(datetime.now()),
+        update_date=str(datetime.now()),
+    )
+    db.add(u)
+    await db.commit()
+    await db.refresh(u)
+    return u
+
+
+@pytest.fixture
+async def mitglied(db, acme, ada):
+    rolle = Role(
+        id=4,
+        name="User",
+        org_id=acme.id,
+        role_type=RoleTypeEnum.TYPE_ORGANIZATION,
+        role_uuid="role_user",
+        rights={},
+        creation_date=str(datetime.now()),
+        update_date=str(datetime.now()),
+    )
+    db.add(rolle)
+    await db.commit()
+    db.add(
+        UserOrganization(
+            user_id=ada.id,
+            org_id=acme.id,
+            role_id=rolle.id,
+            creation_date=str(datetime.now()),
+            update_date=str(datetime.now()),
+        )
+    )
+    await db.commit()
+    return ada
+
+
+def _bearer(wert: str = AUSWEIS) -> dict:
+    return {"Authorization": f"Bearer {wert}"}
+
+
+def _set_cookie_zeilen(response) -> list:
+    return response.headers.get_list("set-cookie")
+
+
+def _cookie_zeile(response, name: str) -> str:
+    for zeile in _set_cookie_zeilen(response):
+        if zeile.startswith(name + "="):
+            return zeile
+    raise AssertionError(f"kein Set-Cookie fuer {name}")
+
+
+def _log_texte(caplog) -> str:
+    # Ohne die DEBUG-Zeilen des SQLite-Treibers der Tests: aiosqlite schreibt jede
+    # Abfrage samt Parametern, unabhaengig vom Einstieg (im Betrieb Postgres, kein DEBUG).
+    eigene = [r for r in caplog.records if not r.name.startswith("aiosqlite")]
+    return "\n".join(r.getMessage() + " " + str(r.args) for r in eigene)
+
+
+def _kopf_pruefen(response) -> None:
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+
+
+def _seite_pruefen(response, status: int) -> None:
+    assert response.status_code == status
+    _kopf_pruefen(response)
+    assert response.headers["content-type"].startswith("text/html")
+    assert f'href="{WEB_URL}/login"' in response.text
+    assert "Mit Passwort anmelden" in response.text
+    assert AUSWEIS not in response.text
+    assert EMAIL not in response.text
+    assert _set_cookie_zeilen(response) == []
+
+
+async def test_einstieg_aus_404(client, monkeypatch, erlaubt):
+    monkeypatch.setenv("LEARNHOUSE_VIBEMIND_EINSTIEG", "aus")
+    response = await client.get(PFAD, headers=_bearer())
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not Found"}
+    _kopf_pruefen(response)
+    assert erlaubt.fragen_mit == []
+
+
+async def test_einstieg_ohne_org_slug_404(client, monkeypatch, erlaubt):
+    monkeypatch.delenv("LEARNHOUSE_VIBEMIND_ORG_SLUG")
+    response = await client.get(PFAD, headers=_bearer())
+    assert response.status_code == 404
+    _kopf_pruefen(response)
+
+
+async def test_einstieg_ratenbremse_429(client, erlaubt):
+    with patch.object(einstieg_router, "check_login_rate_limit", return_value=(False, 120)):
+        response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 429)
+    assert response.headers["retry-after"] == "120"
+    assert erlaubt.fragen_mit == []
+
+
+async def test_einstieg_ohne_bearer_401(client, erlaubt):
+    response = await client.get(PFAD)
+    _seite_pruefen(response, 401)
+    assert "VibeMind-App" in response.text
+    assert erlaubt.fragen_mit == []
+
+
+async def test_einstieg_unbekannt_401(client, einlass_mit):
+    falsch = einlass_mit(Auskunft("unbekannt"))
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 401)
+    assert falsch.fragen_mit == [(AUSWEIS, "learning")]
+
+
+async def test_einstieg_bereich_fehlt_403(client, einlass_mit, mitglied):
+    einlass_mit(Auskunft("bereich_fehlt", "member:m-1"))
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 403)
+    assert "Kein Zugang zu Lernen" in response.text
+
+
+async def test_einstieg_zugang_nicht_erreichbar_503(client, einlass_mit):
+    einlass_mit(Auskunft("nicht_erreichbar"))
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 503)
+    assert "/login" in response.text
+
+
+async def test_einstieg_schluessel_statt_mitglied_403(client, einlass_mit, mitglied):
+    einlass_mit(Auskunft("erlaubt", "key:k-1"))
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 403)
+
+
+async def test_einstieg_kein_konto_403(client, erlaubt, acme):
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 403)
+    assert "noch kein Konto" in response.text
+    assert EMAIL not in response.text
+
+
+async def test_einstieg_nicht_in_org_403(client, erlaubt, acme, ada):
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 403)
+    assert "noch kein Konto" in response.text
+
+
+async def test_einstieg_sso_aus_403(client, db, erlaubt, mitglied, acme):
+    db.add(
+        OrganizationConfig(
+            org_id=acme.id,
+            config={
+                "config_version": "2.0",
+                "admin_toggles": {"security": {"allowed_auth_methods": ["password"]}},
+            },
+            creation_date=str(datetime.now()),
+            update_date=str(datetime.now()),
+        )
+    )
+    await db.commit()
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 403)
+    assert "Anmeldeart" in response.text
+
+
+async def test_einstieg_erfolg(client, erlaubt, mitglied, acme):
+    response = await client.get(PFAD, params={"weiter": "/kurse"}, headers=_bearer())
+    assert response.status_code == 302
+    assert response.headers["location"] == f"{WEB_URL}/kurse"
+    _kopf_pruefen(response)
+    access = _cookie_zeile(response, JWT_COOKIE_NAME).split(";")[0].split("=", 1)[1]
+    _cookie_zeile(response, JWT_REFRESH_COOKIE_NAME)
+    nutzlast = decode_jwt(access)
+    assert nutzlast[AMR_CLAIM] == "sso"
+    assert nutzlast[SORG_CLAIM] == acme.id
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_einstieg_weiter_fremd_wird_wurzel(client, erlaubt, mitglied):
+    response = await client.get(
+        PFAD, params={"weiter": "//boese.example.invalid/x"}, headers=_bearer()
+    )
+    assert response.status_code == 302
+    assert response.headers["location"] == f"{WEB_URL}/"
+
+
+async def test_einstieg_cookies_ueber_http_ohne_secure(client, erlaubt, mitglied):
+    response = await client.get(PFAD, headers=_bearer())
+    assert response.status_code == 302
+    zeilen = _set_cookie_zeilen(response)
+    assert len(zeilen) == 3
+    for zeile in zeilen:
+        assert "secure" not in zeile.lower()
+        assert "path=/" in zeile.lower()
+        assert "samesite=lax" in zeile.lower()
+    sitzung = _cookie_zeile(response, "LH_session")
+    assert sitzung.startswith("LH_session=1;")
+    assert "httponly" not in sitzung.lower()
+    assert "httponly" in _cookie_zeile(response, JWT_COOKIE_NAME).lower()
+    assert "httponly" in _cookie_zeile(response, JWT_REFRESH_COOKIE_NAME).lower()
+    assert "max-age=28800" in _cookie_zeile(response, JWT_COOKIE_NAME).lower()
+    assert "max-age=2592000" in _cookie_zeile(response, JWT_REFRESH_COOKIE_NAME).lower()
+    assert "max-age=2592000" in sitzung.lower()
+
+
+async def test_einstieg_cookies_ueber_https_mit_secure(https_client, erlaubt, mitglied):
+    response = await https_client.get(PFAD, headers=_bearer())
+    assert response.status_code == 302
+    zeilen = _set_cookie_zeilen(response)
+    assert len(zeilen) == 3
+    for zeile in zeilen:
+        assert "secure" in zeile.lower()
+
+
+async def test_einstieg_cookies_hinter_eigenem_proxy_mit_secure(client, erlaubt, mitglied):
+    # Der Testclient kommt von 127.0.0.1; einem Proxy auf dem eigenen Rechner wird geglaubt.
+    response = await client.get(
+        PFAD, headers={**_bearer(), "X-Forwarded-Proto": "https"}
+    )
+    assert response.status_code == 302
+    for zeile in _set_cookie_zeilen(response):
+        assert "secure" in zeile.lower()
+
+
+async def test_einstieg_gross_klein(client, einlass_mit, mitglied):
+    wert = _ausweis(email="ADA@EXAMPLE.INVALID")
+    einlass_mit(Auskunft("erlaubt", "member:m-1"))
+    response = await client.get(PFAD, headers=_bearer(wert))
+    assert response.status_code == 302
+
+
+async def test_einstieg_mfa(client, db, erlaubt, mitglied):
+    now = str(datetime.now())
+    db.add(
+        UserMFA(
+            user_id=mitglied.id,
+            secret_encrypted="ciphertext",
+            confirmed_at=now,
+            creation_date=now,
+            update_date=now,
+        )
+    )
+    await db.commit()
+    response = await client.get(PFAD, params={"weiter": "/kurse"}, headers=_bearer())
+    assert response.status_code == 302
+    ort = response.headers["location"]
+    assert ort.startswith(f"{WEB_URL}/auth/login?mfa_token=")
+    assert "redirect_to=%2Fkurse" in ort
+    assert _set_cookie_zeilen(response) == []
+    _kopf_pruefen(response)
+
+
+async def test_einstieg_fehler_ohne_daten_im_log(client, erlaubt, mitglied, caplog):
+    caplog.set_level(logging.DEBUG)
+    with patch.object(
+        einstieg_router, "resolve_org", side_effect=RuntimeError(f"kaputt {EMAIL}")
+    ):
+        response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 500)
+    texte = _log_texte(caplog)
+    assert EMAIL not in texte
+    assert AUSWEIS not in texte
+
+
+async def test_einstieg_kein_ausweis_im_log(client, einlass_mit, mitglied, caplog):
+    caplog.set_level(logging.DEBUG)
+    for auskunft in (
+        Auskunft("erlaubt", "member:m-1"),
+        Auskunft("unbekannt"),
+        Auskunft("bereich_fehlt", "member:m-1"),
+        Auskunft("nicht_erreichbar"),
+    ):
+        einlass_mit(auskunft)
+        await client.get(PFAD, headers=_bearer())
+    texte = _log_texte(caplog)
+    assert "vibemind-einstieg" in texte
+    assert AUSWEIS not in texte
+    assert EMAIL not in texte
+    assert EMAIL.split("@")[0] + "@" not in texte
