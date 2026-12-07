@@ -1,0 +1,3 @@
+# Byte-genaue Kopien aus vibemind-os: Zeilenenden nie umwandeln (der Hash in der .herkunft prueft die Bytes).
+vibemind_einlass.py -text
+vibemind_einlass.herkunft -text
