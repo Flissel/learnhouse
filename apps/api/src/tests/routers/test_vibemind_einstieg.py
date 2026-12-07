@@ -426,10 +426,62 @@ async def test_einstieg_mfa(client, db, erlaubt, mitglied):
     response = await client.get(PFAD, params={"weiter": "/kurse"}, headers=_bearer())
     assert response.status_code == 302
     ort = response.headers["location"]
-    assert ort.startswith(f"{WEB_URL}/auth/login?mfa_token=")
+    # /login ist der Anmeldepfad der Web-Oberflaeche; /auth/login waere dort 404.
+    assert ort.startswith(f"{WEB_URL}/login?mfa_token=")
     assert "redirect_to=%2Fkurse" in ort
-    assert _set_cookie_zeilen(response) == []
+    zeilen = _set_cookie_zeilen(response)
+    assert not any(z.startswith(JWT_COOKIE_NAME + "=") for z in zeilen)
+    assert not any(z.startswith(JWT_REFRESH_COOKIE_NAME + "=") for z in zeilen)
+    # Eine alte Marke wuerde /login auf /home umleiten und das mfa_token verlieren.
+    assert len(zeilen) == 1
+    marke = _cookie_zeile(response, "LH_session").lower()
+    assert "max-age=0" in marke
+    assert "path=/" in marke
+    assert "samesite=lax" in marke
+    assert "secure" not in marke
     _kopf_pruefen(response)
+
+
+async def test_einstieg_mfa_ueber_https_marke_secure(https_client, db, erlaubt, mitglied):
+    now = str(datetime.now())
+    db.add(
+        UserMFA(
+            user_id=mitglied.id,
+            secret_encrypted="ciphertext",
+            confirmed_at=now,
+            creation_date=now,
+            update_date=now,
+        )
+    )
+    await db.commit()
+    response = await https_client.get(PFAD, headers=_bearer())
+    assert response.status_code == 302
+    marke = _cookie_zeile(response, "LH_session").lower()
+    assert "max-age=0" in marke
+    assert "secure" in marke
+
+
+async def test_einstieg_zwei_konten_nur_gross_klein_403(client, db, erlaubt, mitglied):
+    # Zwei Konten, deren Adressen sich nur in Gross- und Kleinschreibung unterscheiden:
+    # keins wird beliebig gewaehlt.
+    db.add(
+        User(
+            id=32,
+            username="ada2",
+            first_name="Ada",
+            last_name="Zwei",
+            email="Ada@Example.Invalid",
+            password="hashed_password",
+            user_uuid="user_ada2",
+            email_verified=True,
+            creation_date=str(datetime.now()),
+            update_date=str(datetime.now()),
+        )
+    )
+    await db.commit()
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 403)
+    assert "noch kein Konto" in response.text
 
 
 async def test_einstieg_fehler_ohne_daten_im_log(client, erlaubt, mitglied, caplog):

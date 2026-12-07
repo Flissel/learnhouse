@@ -144,6 +144,26 @@ def _sitzung_setzen(response: Response, access: str, refresh: str, request: Requ
     response.set_cookie(SITZUNG_MARKE, "1", max_age=_REFRESH_MAX, httponly=False, **gemeinsam)
 
 
+def _sitzung_marke_loeschen(response: Response, request: Request) -> None:
+    """Laesst eine alte ``LH_session``-Marke ablaufen (gleicher Pfad, Domain, Secure).
+
+    Sonst schickt die Web-Oberflaeche ``/login`` sofort auf ``/home`` weiter und das
+    ``mfa_token`` geht verloren.
+    """
+    sicher = _browser_https(request)
+    domain = get_cookie_domain_for_request(request)
+    response.set_cookie(
+        SITZUNG_MARKE,
+        "",
+        max_age=0,
+        httponly=False,
+        path="/",
+        samesite="lax",
+        secure=sicher,
+        domain=domain,
+    )
+
+
 def _abgelehnt(grund: str) -> None:
     # Nur der Grund, nie Ausweis, E-Mail-Adresse oder Adresse.
     _logger.info("vibemind-einstieg abgelehnt grund=%s", grund)
@@ -189,12 +209,15 @@ async def _einsteigen(
     if org is None:
         _abgelehnt("keine_org")
         return _seite(status.HTTP_403_FORBIDDEN, *_KEIN_KONTO, web_url)
-    user = (
-        await db_session.execute(select(User).where(func.lower(User.email) == email))
-    ).scalars().first()
-    if user is None:
-        _abgelehnt("kein_konto")
+    # Hoechstens zwei lesen: Passen mehrere Konten (Adressen, die sich nur in Gross- und
+    # Kleinschreibung unterscheiden), wird keins beliebig ausgewaehlt.
+    treffer = (
+        await db_session.execute(select(User).where(func.lower(User.email) == email).limit(2))
+    ).scalars().all()
+    if len(treffer) != 1:
+        _abgelehnt("kein_konto" if not treffer else "mehrere_konten")
         return _seite(status.HTTP_403_FORBIDDEN, *_KEIN_KONTO, web_url)
+    user = treffer[0]
     mitglied = (
         await db_session.execute(
             select(UserOrganization).where(
@@ -222,9 +245,11 @@ async def _einsteigen(
     if issue.mfa_required:
         abfrage = urllib.parse.urlencode({"mfa_token": issue.mfa_token, "redirect_to": weiter})
         _logger.info("vibemind-einstieg zweiter_faktor")
-        return _kopf(
-            RedirectResponse(f"{web_url}/auth/login?{abfrage}", status_code=status.HTTP_302_FOUND)
-        )
+        # /login, nicht /auth/login: Nur /login ist in der Web-Oberflaeche ein Anmeldepfad
+        # (die Middleware schreibt ihn auf /auth/login um), /auth/login waere dort 404.
+        antwort = RedirectResponse(f"{web_url}/login?{abfrage}", status_code=status.HTTP_302_FOUND)
+        _sitzung_marke_loeschen(antwort, request)
+        return _kopf(antwort)
 
     await update_login_info(user, get_client_ip(request), db_session)
     antwort = RedirectResponse(f"{web_url}{weiter}", status_code=status.HTTP_302_FOUND)
