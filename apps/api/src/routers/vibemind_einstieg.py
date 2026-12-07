@@ -117,17 +117,21 @@ def _seite(status: int, titel: str, text: str, web_url: str) -> HTMLResponse:
 def _browser_https(request: Request) -> bool:
     """Ob der Browser die Seite ueber https sieht (dann erst ``Secure``-Cookies).
 
-    Anders als ``is_request_secure`` ist reines http hier nie ``Secure``, auch ohne
-    Entwicklungsmodus: Chromium verwirft ein ``Secure``-Cookie von einer http-Adresse.
-    ``X-Forwarded-Proto`` zaehlt nur von einem Proxy auf Loopback oder einer privaten
-    Adresse (dieselbe Vertrauensregel wie ``is_request_secure``).
+    Reihenfolge wie ``is_request_secure``: Kommt die direkte Verbindung von Loopback oder
+    einer privaten Adresse, entscheidet ``X-Forwarded-Proto``, wenn es ``https`` oder
+    ``http`` lautet. Sonst entscheidet das Schema der Adresse. Anders als
+    ``is_request_secure`` gibt es keinen Rueckfall auf den Entwicklungsmodus: Reines http
+    ist hier nie ``Secure``, denn Chromium verwirft ein ``Secure``-Cookie von einer
+    http-Adresse.
     """
-    if request.url.scheme == "https":
-        return True
     direkt = request.client.host if request.client else None
     if direkt and _is_trusted_proxy(direkt):
-        return request.headers.get("x-forwarded-proto", "").strip().lower() == "https"
-    return False
+        weitergeleitet = request.headers.get("x-forwarded-proto", "").lower()
+        if weitergeleitet == "https":
+            return True
+        if weitergeleitet == "http":
+            return False
+    return request.url.scheme == "https"
 
 
 def _sitzung_setzen(response: Response, access: str, refresh: str, request: Request) -> None:
@@ -163,6 +167,11 @@ async def _einsteigen(
 
     # Die Auskunft kann bis zur Zeitgrenze des Einlasses dauern: nicht im Event-Loop warten.
     auskunft = await run_in_threadpool(vibemind_einstieg.einlass().fragen, wert, BEREICH)
+    if auskunft.alt:
+        # Eine im Ausfall gemerkte Antwort (bis zu Stunden alt) reicht nicht fuer eine
+        # neue Sitzung von 8 h / 30 Tagen, auch wenn sie "erlaubt" lautet.
+        _abgelehnt("alte_auskunft")
+        return _seite(status.HTTP_503_SERVICE_UNAVAILABLE, *_NICHT_ERREICHBAR, web_url)
     if auskunft.art != "erlaubt":
         _abgelehnt(auskunft.art if auskunft.art.isidentifier() else "anders")
         if auskunft.art in ("kein_wert", "unbekannt"):

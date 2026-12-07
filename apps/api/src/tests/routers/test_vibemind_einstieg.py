@@ -257,6 +257,31 @@ async def test_einstieg_zugang_nicht_erreichbar_503(client, einlass_mit):
     assert "/login" in response.text
 
 
+async def test_einstieg_alte_auskunft_503(client, einlass_mit, mitglied):
+    # Im Ausfall gemerkte Antwort: auch "erlaubt" oeffnet den Einstieg nicht.
+    einlass_mit(Auskunft("erlaubt", "member:m-1", alt=True))
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 503)
+    assert "/login" in response.text
+
+
+@pytest.mark.parametrize(
+    "art, status",
+    [
+        ("kein_wert", 401),
+        ("fremd", 403),
+        ("gesperrt", 403),
+        ("nicht_eingerichtet", 503),
+        ("etwas_neues", 403),
+    ],
+)
+async def test_einstieg_auskunft_zuordnung(client, einlass_mit, mitglied, art, status):
+    subjekt = "member:m-1" if art == "gesperrt" else ""
+    einlass_mit(Auskunft(art, subjekt))
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, status)
+
+
 async def test_einstieg_schluessel_statt_mitglied_403(client, einlass_mit, mitglied):
     einlass_mit(Auskunft("erlaubt", "key:k-1"))
     response = await client.get(PFAD, headers=_bearer())
@@ -294,7 +319,8 @@ async def test_einstieg_sso_aus_403(client, db, erlaubt, mitglied, acme):
     assert "Anmeldeart" in response.text
 
 
-async def test_einstieg_erfolg(client, erlaubt, mitglied, acme):
+async def test_einstieg_erfolg(client, db, erlaubt, mitglied, acme):
+    assert mitglied.last_login_at is None
     response = await client.get(PFAD, params={"weiter": "/kurse"}, headers=_bearer())
     assert response.status_code == 302
     assert response.headers["location"] == f"{WEB_URL}/kurse"
@@ -305,6 +331,19 @@ async def test_einstieg_erfolg(client, erlaubt, mitglied, acme):
     assert nutzlast[AMR_CLAIM] == "sso"
     assert nutzlast[SORG_CLAIM] == acme.id
     assert response.headers["cache-control"] == "no-store"
+    await db.refresh(mitglied)
+    assert mitglied.last_login_at
+
+
+async def test_einstieg_gespeicherte_email_gross_klein(client, db, erlaubt, mitglied):
+    # In LearnHouse steht die Adresse gemischt geschrieben, im Ausweis klein.
+    mitglied.email = "Ada@Example.Invalid"
+    db.add(mitglied)
+    await db.commit()
+    response = await client.get(PFAD, headers=_bearer())
+    assert response.status_code == 302
+    assert response.headers["location"] == f"{WEB_URL}/"
+    _cookie_zeile(response, JWT_COOKIE_NAME)
 
 
 async def test_einstieg_weiter_fremd_wird_wurzel(client, erlaubt, mitglied):
@@ -351,6 +390,18 @@ async def test_einstieg_cookies_hinter_eigenem_proxy_mit_secure(client, erlaubt,
     assert response.status_code == 302
     for zeile in _set_cookie_zeilen(response):
         assert "secure" in zeile.lower()
+
+
+async def test_einstieg_eigener_proxy_meldet_http_ohne_secure(https_client, erlaubt, mitglied):
+    # Wie is_request_secure: Beim vertrauten Proxy entscheidet X-Forwarded-Proto vor dem Schema.
+    response = await https_client.get(
+        PFAD, headers={**_bearer(), "X-Forwarded-Proto": "http"}
+    )
+    assert response.status_code == 302
+    zeilen = _set_cookie_zeilen(response)
+    assert len(zeilen) == 3
+    for zeile in zeilen:
+        assert "secure" not in zeile.lower()
 
 
 async def test_einstieg_gross_klein(client, einlass_mit, mitglied):
