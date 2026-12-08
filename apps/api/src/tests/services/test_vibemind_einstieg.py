@@ -1,24 +1,11 @@
 """Tests for src/services/auth/vibemind_einstieg.py (Bausteine des Einstiegs ueber VibeMind)."""
 
-import base64
-import json
-
 from src.services.auth import vibemind_einstieg
 from src.services.auth.vibemind_einstieg import (
     einlass,
     einstellungen_lesen,
-    email_aus_ausweis,
     weiter_pfad,
 )
-
-
-def _b64(daten: bytes) -> str:
-    return base64.urlsafe_b64encode(daten).rstrip(b"=").decode("ascii")
-
-
-def _ausweis(nutzlast: dict) -> str:
-    kopf = _b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-    return f"{kopf}.{_b64(json.dumps(nutzlast).encode())}.{_b64(b'sig')}"
 
 
 def test_einstellungen_aus_wenn_leer():
@@ -46,18 +33,10 @@ def test_web_url_nur_http():
         assert einstellungen_lesen({"LEARNHOUSE_VIBEMIND_WEB_URL": roh}).web_url == ""
 
 
-def test_email_nur_fuer_dasselbe_mitglied():
-    wert = _ausweis({"sub": "u-1", "email": "Ada@Example.Invalid"})
-    assert email_aus_ausweis(wert, "member:u-1") == "ada@example.invalid"
-    assert email_aus_ausweis(wert, "member:u-2") is None
-    assert email_aus_ausweis(wert, "key:u-1") is None
-
-
-def test_email_kaputter_ausweis():
-    assert email_aus_ausweis("x", "member:u-1") is None
-    assert email_aus_ausweis("a.b.c", "member:u-1") is None
-    assert email_aus_ausweis(_ausweis({"sub": "u-1"}), "member:u-1") is None
-    assert email_aus_ausweis(_ausweis({"sub": "u-1", "email": ""}), "member:u-1") is None
+def test_adresse_nie_aus_dem_ausweis():
+    # Die Adresse kommt nur aus der Auskunft des Zugangsdienstes (Auskunft.mail).
+    assert not hasattr(vibemind_einstieg, "email_aus_ausweis")
+    assert not hasattr(vibemind_einstieg, "_nutzlast")
 
 
 def test_weiter_nur_pfad():

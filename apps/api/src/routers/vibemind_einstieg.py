@@ -2,8 +2,10 @@
 
 Die VibeMind-App oeffnet "Lernen" mit ihrem eigenen Ausweis (``Authorization: Bearer``)
 statt mit einem Magic-Link. Der Einstieg laesst den Ausweis vom Zugangsdienst pruefen
-(Bereich ``learning``), sucht das Konto mit derselben E-Mail-Adresse in der eingestellten
-Organisation und meldet es mit ``amr = "sso"`` an. Danach leitet er auf die Web-Oberflaeche.
+(Bereich ``learning``), sucht das Konto mit der Adresse, die der Zugangsdienst fuer das
+Mitglied hinterlegt hat (``Auskunft.mail``), in der eingestellten Organisation und meldet es
+mit ``amr = "sso"`` an. Danach leitet er auf die Web-Oberflaeche. Die Adresse im Ausweis wird
+nicht gelesen: Der Nutzer kann sie in VibeMind ohne Bestaetigung aendern.
 
 Nur mit ``LEARNHOUSE_VIBEMIND_EINSTIEG=an`` eingeschaltet, sonst 404. Kein Ausweis, keine
 E-Mail-Adresse und keine Adresse steht in einem Log, einer Fehlerseite oder einer Antwort.
@@ -32,7 +34,7 @@ from src.security.session_context import AUTH_METHOD_SSO
 from src.services.auth import vibemind_einstieg
 from src.services.auth.magic_login import resolve_org
 from src.services.auth.session import issue_session_or_challenge
-from src.services.auth.vibemind_einlass import bearer_aus
+from src.services.auth.vibemind_einlass import Auskunft, bearer_aus
 from src.services.orgs.auth_policy import enforce_login_auth_method
 from src.services.security.account_lockout import update_login_info
 from src.services.security.rate_limiting import (
@@ -164,6 +166,18 @@ def _sitzung_marke_loeschen(response: Response, request: Request) -> None:
     )
 
 
+def _adresse(auskunft: Auskunft) -> str:
+    """Die hinterlegte Adresse aus der Auskunft, klein geschrieben; "" wenn es keine gibt.
+
+    Nur bei einem Mitglied (``member:``), nie bei einem Schluessel. Bleibt nach dem Kuerzen
+    ein Leer- oder Steuerzeichen in der Adresse, gilt sie als leer (fail-closed).
+    """
+    email = auskunft.mail.strip().lower() if auskunft.subjekt.startswith("member:") else ""
+    if any(z.isspace() or not z.isprintable() for z in email):
+        return ""
+    return email
+
+
 def _abgelehnt(grund: str) -> None:
     # Nur der Grund, nie Ausweis, E-Mail-Adresse oder Adresse.
     _logger.info("vibemind-einstieg abgelehnt grund=%s", grund)
@@ -200,10 +214,11 @@ async def _einsteigen(
             return _seite(status.HTTP_503_SERVICE_UNAVAILABLE, *_NICHT_ERREICHBAR, web_url)
         return _seite(status.HTTP_403_FORBIDDEN, *_KEIN_ZUGANG, web_url)
 
-    email = vibemind_einstieg.email_aus_ausweis(wert, auskunft.subjekt)
-    if email is None:
-        _abgelehnt("kein_mitglied")
-        return _seite(status.HTTP_403_FORBIDDEN, *_KEIN_ZUGANG, web_url)
+    # Nur die hinterlegte Adresse aus der Auskunft, nie die Adresse im Ausweis.
+    email = _adresse(auskunft)
+    if not email:
+        _abgelehnt("keine_adresse")
+        return _seite(status.HTTP_403_FORBIDDEN, *_KEIN_KONTO, web_url)
 
     org = await resolve_org(org_slug, db_session)
     if org is None:

@@ -1,7 +1,9 @@
 """Endpoint tests for GET /api/v1/auth/vibemind/einstieg (src/routers/vibemind_einstieg.py).
 
 Der Einstieg meldet einen Nutzer mit dem Ausweis der VibeMind-App bei LearnHouse an.
-Die Auskunft des Zugangsdienstes wird hier durch ein festes Ergebnis ersetzt.
+Die Auskunft des Zugangsdienstes wird hier durch ein festes Ergebnis ersetzt. Die Adresse,
+nach der das Konto gesucht wird, kommt nur aus der Auskunft (``Auskunft.mail``), nie aus
+dem Ausweis: Im Ausweis steht die Adresse, die der Nutzer selbst ohne Bestaetigung aendern kann.
 """
 
 import base64
@@ -30,6 +32,7 @@ from src.services.auth.vibemind_einlass import Auskunft
 WEB_URL = "http://web.example.invalid:13000"
 PFAD = "/api/v1/auth/vibemind/einstieg"
 EMAIL = "ada@example.invalid"
+MALLORY = "mallory@example.invalid"
 
 
 def _ausweis(sub: str = "m-1", email: str = EMAIL) -> str:
@@ -79,7 +82,7 @@ def einlass_mit(monkeypatch):
 
 @pytest.fixture
 def erlaubt(einlass_mit):
-    return einlass_mit(Auskunft("erlaubt", "member:m-1"))
+    return einlass_mit(Auskunft("erlaubt", "member:m-1", False, EMAIL))
 
 
 @pytest.fixture
@@ -167,6 +170,37 @@ async def mitglied(db, acme, ada):
     return ada
 
 
+@pytest.fixture
+async def mallory(db, mitglied, acme):
+    # Ein zweites Konto in derselben Organisation, Rolle wie Ada.
+    u = User(
+        id=33,
+        username="mallory",
+        first_name="Mallory",
+        last_name="Example",
+        email=MALLORY,
+        password="hashed_password",
+        user_uuid="user_mallory",
+        email_verified=True,
+        creation_date=str(datetime.now()),
+        update_date=str(datetime.now()),
+    )
+    db.add(u)
+    await db.commit()
+    db.add(
+        UserOrganization(
+            user_id=u.id,
+            org_id=acme.id,
+            role_id=4,
+            creation_date=str(datetime.now()),
+            update_date=str(datetime.now()),
+        )
+    )
+    await db.commit()
+    await db.refresh(u)
+    return u
+
+
 def _bearer(wert: str = AUSWEIS) -> dict:
     return {"Authorization": f"Bearer {wert}"}
 
@@ -244,7 +278,7 @@ async def test_einstieg_unbekannt_401(client, einlass_mit):
 
 
 async def test_einstieg_bereich_fehlt_403(client, einlass_mit, mitglied):
-    einlass_mit(Auskunft("bereich_fehlt", "member:m-1"))
+    einlass_mit(Auskunft("bereich_fehlt", "member:m-1", False, EMAIL))
     response = await client.get(PFAD, headers=_bearer())
     _seite_pruefen(response, 403)
     assert "Kein Zugang zu Lernen" in response.text
@@ -259,7 +293,7 @@ async def test_einstieg_zugang_nicht_erreichbar_503(client, einlass_mit):
 
 async def test_einstieg_alte_auskunft_503(client, einlass_mit, mitglied):
     # Im Ausfall gemerkte Antwort: auch "erlaubt" oeffnet den Einstieg nicht.
-    einlass_mit(Auskunft("erlaubt", "member:m-1", alt=True))
+    einlass_mit(Auskunft("erlaubt", "member:m-1", alt=True, mail=EMAIL))
     response = await client.get(PFAD, headers=_bearer())
     _seite_pruefen(response, 503)
     assert "/login" in response.text
@@ -276,16 +310,69 @@ async def test_einstieg_alte_auskunft_503(client, einlass_mit, mitglied):
     ],
 )
 async def test_einstieg_auskunft_zuordnung(client, einlass_mit, mitglied, art, status):
-    subjekt = "member:m-1" if art == "gesperrt" else ""
-    einlass_mit(Auskunft(art, subjekt))
+    subjekt, mail = ("member:m-1", EMAIL) if art == "gesperrt" else ("", "")
+    einlass_mit(Auskunft(art, subjekt, False, mail))
     response = await client.get(PFAD, headers=_bearer())
     _seite_pruefen(response, status)
 
 
-async def test_einstieg_schluessel_statt_mitglied_403(client, einlass_mit, mitglied):
-    einlass_mit(Auskunft("erlaubt", "key:k-1"))
+@pytest.mark.parametrize("mail", ["", EMAIL])
+async def test_einstieg_schluessel_statt_mitglied_403(client, einlass_mit, mitglied, mail):
+    # Ein Schluessel bringt nie eine Adresse; auch wenn doch eine kaeme, zaehlt sie nicht.
+    einlass_mit(Auskunft("erlaubt", "key:k-1", False, mail))
     response = await client.get(PFAD, headers=_bearer())
     _seite_pruefen(response, 403)
+    assert "noch kein Konto" in response.text
+
+
+async def test_einstieg_adresse_aus_auskunft_nicht_aus_ausweis(
+    client, einlass_mit, mitglied, mallory
+):
+    # Im Ausweis steht die Adresse, die der Nutzer selbst aendern kann (hier Mallorys).
+    # Massgeblich ist allein die hinterlegte Adresse aus der Auskunft (Adas).
+    einlass_mit(Auskunft("erlaubt", "member:m-1", False, EMAIL))
+    response = await client.get(PFAD, headers=_bearer(_ausweis(email=MALLORY)))
+    assert response.status_code == 302
+    access = _cookie_zeile(response, JWT_COOKIE_NAME).split(";")[0].split("=", 1)[1]
+    nutzlast = decode_jwt(access)
+    assert nutzlast["sub"] == mitglied.email
+    assert nutzlast["sub"] != mallory.email
+
+
+async def test_einstieg_auskunft_ohne_mail_403(client, einlass_mit, mitglied):
+    # Der Ausweis traegt Adas Adresse, die Auskunft keine: kein Konto, keine Sitzung.
+    einlass_mit(Auskunft("erlaubt", "member:m-1", False, ""))
+    response = await client.get(PFAD, headers=_bearer(_ausweis(email=EMAIL)))
+    _seite_pruefen(response, 403)
+    assert "noch kein Konto" in response.text
+    assert "set-cookie" not in response.headers
+
+
+@pytest.mark.parametrize(
+    "mail",
+    [
+        "   ",
+        "ada @example.invalid",
+        "ada@example.invalid\x00",
+        "ada@exa\tmple.invalid",
+        "ada@example.invalid\x7f",
+        "ada @example.invalid",
+    ],
+)
+async def test_einstieg_auskunft_mail_mit_leer_oder_steuerzeichen_403(
+    client, einlass_mit, mitglied, mail
+):
+    einlass_mit(Auskunft("erlaubt", "member:m-1", False, mail))
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 403)
+    assert "noch kein Konto" in response.text
+
+
+async def test_einstieg_auskunft_mail_mit_rand_wird_gekuerzt(client, einlass_mit, mitglied):
+    einlass_mit(Auskunft("erlaubt", "member:m-1", False, f"  {EMAIL}\n"))
+    response = await client.get(PFAD, headers=_bearer())
+    assert response.status_code == 302
+    _cookie_zeile(response, JWT_COOKIE_NAME)
 
 
 async def test_einstieg_kein_konto_403(client, erlaubt, acme):
@@ -336,7 +423,7 @@ async def test_einstieg_erfolg(client, db, erlaubt, mitglied, acme):
 
 
 async def test_einstieg_gespeicherte_email_gross_klein(client, db, erlaubt, mitglied):
-    # In LearnHouse steht die Adresse gemischt geschrieben, im Ausweis klein.
+    # In LearnHouse steht die Adresse gemischt geschrieben, in der Auskunft klein.
     mitglied.email = "Ada@Example.Invalid"
     db.add(mitglied)
     await db.commit()
@@ -405,10 +492,11 @@ async def test_einstieg_eigener_proxy_meldet_http_ohne_secure(https_client, erla
 
 
 async def test_einstieg_gross_klein(client, einlass_mit, mitglied):
-    wert = _ausweis(email="ADA@EXAMPLE.INVALID")
-    einlass_mit(Auskunft("erlaubt", "member:m-1"))
-    response = await client.get(PFAD, headers=_bearer(wert))
+    # In der Auskunft steht die Adresse gross geschrieben, in LearnHouse klein.
+    einlass_mit(Auskunft("erlaubt", "member:m-1", False, "ADA@EXAMPLE.INVALID"))
+    response = await client.get(PFAD, headers=_bearer())
     assert response.status_code == 302
+    _cookie_zeile(response, JWT_COOKIE_NAME)
 
 
 async def test_einstieg_mfa(client, db, erlaubt, mitglied):
@@ -499,9 +587,10 @@ async def test_einstieg_fehler_ohne_daten_im_log(client, erlaubt, mitglied, capl
 async def test_einstieg_kein_ausweis_im_log(client, einlass_mit, mitglied, caplog):
     caplog.set_level(logging.DEBUG)
     for auskunft in (
-        Auskunft("erlaubt", "member:m-1"),
+        Auskunft("erlaubt", "member:m-1", False, EMAIL),
+        Auskunft("erlaubt", "member:m-1", False, ""),
         Auskunft("unbekannt"),
-        Auskunft("bereich_fehlt", "member:m-1"),
+        Auskunft("bereich_fehlt", "member:m-1", False, EMAIL),
         Auskunft("nicht_erreichbar"),
     ):
         einlass_mit(auskunft)

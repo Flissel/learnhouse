@@ -5,17 +5,16 @@ Anmelde-Token der App) statt mit einem Magic-Link per E-Mail. Der Einstieg selbs
 baut auf diesen Bausteinen auf:
 
 * :func:`einstellungen_lesen` liest Schalter, Organisation und Ziel der Weiterleitung;
-* :func:`email_aus_ausweis` holt die E-Mail-Adresse aus einem Ausweis, den die Auskunft des
-  Zugangsdienstes schon bestaetigt hat;
 * :func:`weiter_pfad` laesst als Ziel nur einen Pfad auf der eigenen Web-Oberflaeche zu;
 * :func:`einlass` liefert die Pruefung (``vibemind_einlass.Einlass``) einmal je Prozess.
+
+Die E-Mail-Adresse, nach der das Konto gesucht wird, kommt allein aus der Auskunft des
+Zugangsdienstes (``Auskunft.mail``, die hinterlegte Adresse des Mitglieds). Die Adresse im
+Ausweis wird nicht gelesen: Der Nutzer kann sie in VibeMind ohne Bestaetigung aendern.
 
 Nichts hier schreibt einen Ausweis, eine E-Mail-Adresse oder eine Adresse in ein Log.
 """
 
-import base64
-import binascii
-import json
 import os
 import threading
 import urllib.parse
@@ -57,45 +56,6 @@ def einstellungen_lesen(env: Mapping[str, str]) -> EinstiegEinstellungen:
         org_slug=(env.get("LEARNHOUSE_VIBEMIND_ORG_SLUG") or "").strip(),
         web_url=_web_url(env.get("LEARNHOUSE_VIBEMIND_WEB_URL") or ""),
     )
-
-
-def _nutzlast(wert: str) -> Optional[dict]:
-    teile = wert.split(".")
-    if len(teile) != 3 or not teile[1]:
-        return None
-    stueck = teile[1]
-    try:
-        roh = base64.urlsafe_b64decode(stueck + "=" * (-len(stueck) % 4))
-        daten = json.loads(roh.decode("utf-8"))
-    except (binascii.Error, ValueError):  # UnicodeDecodeError und JSONDecodeError sind ValueError
-        return None
-    return daten if isinstance(daten, dict) else None
-
-
-def email_aus_ausweis(wert: str, subjekt: str) -> Optional[str]:
-    """E-Mail-Adresse aus dem Ausweis, in Kleinbuchstaben, oder ``None``.
-
-    Prueft die Signatur NICHT: Die Auskunft des Zugangsdienstes hat genau diesen Wert schon
-    bestaetigt und ``subjekt`` geliefert. Die Adresse gilt nur, wenn ``subjekt`` dasselbe
-    Mitglied nennt wie ``sub`` im Ausweis. Wirft nie.
-    """
-    if not isinstance(wert, str) or not isinstance(subjekt, str):
-        return None
-    if not wert or len(wert) > vibemind_einlass.WERT_MAX:
-        return None
-    daten = _nutzlast(wert)
-    if daten is None:
-        return None
-    sub = daten.get("sub")
-    email = daten.get("email")
-    if not isinstance(sub, str) or not sub or subjekt != f"member:{sub}":
-        return None
-    if not isinstance(email, str):
-        return None
-    email = email.strip()
-    if not email or "@" not in email:
-        return None
-    return email.lower()
 
 
 def weiter_pfad(roh: Optional[str]) -> str:
