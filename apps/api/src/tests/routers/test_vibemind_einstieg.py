@@ -435,17 +435,23 @@ async def _lower_wie_postgres(db) -> None:
     await verbindung.run_sync(setzen)
 
 
-async def test_einstieg_gespeicherte_adresse_nicht_ascii_403(client, db, einlass_mit, mitglied):
+async def test_einstieg_gespeicherte_adresse_nicht_ascii_403(
+    client, db, einlass_mit, mitglied, caplog
+):
     # Gespeichert ist eine Doppelgaenger-Adresse mit dem Kelvin-Zeichen. Faltet die Datenbank
     # sie in lower() auf "kim@example.invalid", findet die Suche genau dieses eine Konto.
     # Es darf trotzdem nicht angemeldet werden.
     await _konto_in_acme(db, 35, "kim2", "\u212aim@example.invalid")
     await _lower_wie_postgres(db)
     einlass_mit(Auskunft("erlaubt", "member:m-1", False, "kim@example.invalid"))
+    caplog.set_level(logging.INFO, logger="learnhouse.auth.vibemind_einstieg")
     response = await client.get(PFAD, headers=_bearer())
     _seite_pruefen(response, 403)
     assert "noch kein Konto" in response.text
     assert "set-cookie" not in response.headers
+    # Der Grund beweist, dass die Suche das Konto fand und erst die ASCII-Pruefung ablehnte,
+    # nicht etwa "kein_konto".
+    assert "abgelehnt grund=konto_nicht_ascii" in _log_texte(caplog)
 
 
 async def test_einstieg_mit_dem_echten_einlass(client, monkeypatch, mitglied, acme):
