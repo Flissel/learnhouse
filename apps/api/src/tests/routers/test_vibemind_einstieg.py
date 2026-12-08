@@ -27,7 +27,7 @@ from src.routers import vibemind_einstieg as einstieg_router
 from src.security.auth import JWT_COOKIE_NAME, JWT_REFRESH_COOKIE_NAME, decode_jwt
 from src.security.session_context import AMR_CLAIM, SORG_CLAIM
 from src.services.auth import vibemind_einstieg
-from src.services.auth.vibemind_einlass import Auskunft
+from src.services.auth.vibemind_einlass import Auskunft, Einlass, Einstellungen
 
 WEB_URL = "http://web.example.invalid:13000"
 PFAD = "/api/v1/auth/vibemind/einstieg"
@@ -317,12 +317,18 @@ async def test_einstieg_auskunft_zuordnung(client, einlass_mit, mitglied, art, s
 
 
 @pytest.mark.parametrize("mail", ["", EMAIL])
-async def test_einstieg_schluessel_statt_mitglied_403(client, einlass_mit, mitglied, mail):
+async def test_einstieg_schluessel_statt_mitglied_403(
+    client, einlass_mit, mitglied, mail, caplog
+):
     # Ein Schluessel bringt nie eine Adresse; auch wenn doch eine kaeme, zaehlt sie nicht.
     einlass_mit(Auskunft("erlaubt", "key:k-1", False, mail))
+    caplog.set_level(logging.INFO, logger="learnhouse.auth.vibemind_einstieg")
     response = await client.get(PFAD, headers=_bearer())
     _seite_pruefen(response, 403)
     assert "noch kein Konto" in response.text
+    texte = _log_texte(caplog)
+    assert "abgelehnt grund=schluessel" in texte
+    assert "keine_adresse" not in texte
 
 
 async def test_einstieg_adresse_aus_auskunft_nicht_aus_ausweis(
@@ -356,7 +362,7 @@ async def test_einstieg_auskunft_ohne_mail_403(client, einlass_mit, mitglied):
         "ada@example.invalid\x00",
         "ada@exa\tmple.invalid",
         "ada@example.invalid\x7f",
-        "ada @example.invalid",
+        "ada\u2028@example.invalid",
     ],
 )
 async def test_einstieg_auskunft_mail_mit_leer_oder_steuerzeichen_403(
@@ -373,6 +379,105 @@ async def test_einstieg_auskunft_mail_mit_rand_wird_gekuerzt(client, einlass_mit
     response = await client.get(PFAD, headers=_bearer())
     assert response.status_code == 302
     _cookie_zeile(response, JWT_COOKIE_NAME)
+
+
+async def _konto_in_acme(db, user_id: int, username: str, email: str) -> User:
+    # Ein weiteres Konto in acme, Rolle wie Ada (Rolle 4 legt die Fixture mitglied an).
+    u = User(
+        id=user_id,
+        username=username,
+        first_name=username.capitalize(),
+        last_name="Example",
+        email=email,
+        password="hashed_password",
+        user_uuid=f"user_{username}",
+        email_verified=True,
+        creation_date=str(datetime.now()),
+        update_date=str(datetime.now()),
+    )
+    db.add(u)
+    await db.commit()
+    db.add(
+        UserOrganization(
+            user_id=u.id,
+            org_id=7,
+            role_id=4,
+            creation_date=str(datetime.now()),
+            update_date=str(datetime.now()),
+        )
+    )
+    await db.commit()
+    await db.refresh(u)
+    return u
+
+
+async def test_einstieg_kelvin_zeichen_in_der_auskunft_403(client, db, einlass_mit, mitglied):
+    # U+212A (Kelvin-Zeichen) wird von str.lower() zu ASCII "k" gefaltet. Die Adresse in
+    # der Auskunft ist damit eine andere als die von Kim und darf Kims Konto nicht treffen.
+    await _konto_in_acme(db, 34, "kim", "kim@example.invalid")
+    einlass_mit(Auskunft("erlaubt", "member:m-1", False, "\u212aim@example.invalid"))
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 403)
+    assert "noch kein Konto" in response.text
+    assert "set-cookie" not in response.headers
+
+
+async def _lower_wie_postgres(db) -> None:
+    # SQLite faltet in lower() nur ASCII; Postgres (UTF-8) faltet auch andere Zeichen.
+    # Fuer diesen Test lower() auf der Test-Verbindung durch str.lower() ersetzen.
+    verbindung = await db.connection()
+
+    def setzen(sync_verbindung) -> None:
+        sync_verbindung.connection.dbapi_connection.create_function(
+            "lower", 1, lambda s: s.lower() if isinstance(s, str) else s
+        )
+
+    await verbindung.run_sync(setzen)
+
+
+async def test_einstieg_gespeicherte_adresse_nicht_ascii_403(client, db, einlass_mit, mitglied):
+    # Gespeichert ist eine Doppelgaenger-Adresse mit dem Kelvin-Zeichen. Faltet die Datenbank
+    # sie in lower() auf "kim@example.invalid", findet die Suche genau dieses eine Konto.
+    # Es darf trotzdem nicht angemeldet werden.
+    await _konto_in_acme(db, 35, "kim2", "\u212aim@example.invalid")
+    await _lower_wie_postgres(db)
+    einlass_mit(Auskunft("erlaubt", "member:m-1", False, "kim@example.invalid"))
+    response = await client.get(PFAD, headers=_bearer())
+    _seite_pruefen(response, 403)
+    assert "noch kein Konto" in response.text
+    assert "set-cookie" not in response.headers
+
+
+async def test_einstieg_mit_dem_echten_einlass(client, monkeypatch, mitglied, acme):
+    # Der echte Einlass (Byte-Kopie aus vibemind-os) liest die Antwort des Zugangsdienstes;
+    # nur das Holen ist ersetzt. Die Adresse kommt aus subject.mail, nicht aus dem Ausweis.
+    gefragt: list = []
+
+    def holen(adresse: str, organisation: str, wert: str):
+        gefragt.append((adresse, organisation))
+        koerper = {
+            "organization": {"slug": "acme"},
+            "subject": {"kind": "member", "id": "m-1", "mail": EMAIL},
+            "access": {"spaces": ["learning"], "blocked": None},
+        }
+        return 200, json.dumps(koerper).encode("utf-8")
+
+    echt = Einlass(
+        Einstellungen(
+            dienst="learnhouse",
+            stufe="scharf",
+            adresse="https://zugang.example.invalid",
+            organisation="acme",
+        ),
+        holen=holen,
+    )
+    monkeypatch.setattr(vibemind_einstieg, "einlass", lambda: echt)
+    response = await client.get(PFAD, headers=_bearer(_ausweis(email=MALLORY)))
+    assert response.status_code == 302
+    assert response.headers["location"] == f"{WEB_URL}/"
+    access = _cookie_zeile(response, JWT_COOKIE_NAME).split(";")[0].split("=", 1)[1]
+    assert decode_jwt(access)["sub"] == mitglied.email
+    assert gefragt == [("https://zugang.example.invalid", "acme")]
 
 
 async def test_einstieg_kein_konto_403(client, erlaubt, acme):

@@ -170,9 +170,14 @@ def _adresse(auskunft: Auskunft) -> str:
     """Die hinterlegte Adresse aus der Auskunft, klein geschrieben; "" wenn es keine gibt.
 
     Nur bei einem Mitglied (``member:``), nie bei einem Schluessel. Bleibt nach dem Kuerzen
-    ein Leer- oder Steuerzeichen in der Adresse, gilt sie als leer (fail-closed).
+    ein Leer- oder Steuerzeichen in der Adresse, gilt sie als leer (fail-closed). Nur ASCII,
+    geprueft VOR ``lower()``: ``str.lower()`` faltet Zeichen wie das Kelvin-Zeichen (U+212A)
+    auf ein ASCII-``k``, danach saehe die Adresse wie ASCII aus und traefe ein fremdes Konto.
     """
-    email = auskunft.mail.strip().lower() if auskunft.subjekt.startswith("member:") else ""
+    roh = auskunft.mail.strip() if auskunft.subjekt.startswith("member:") else ""
+    if not roh.isascii():
+        return ""
+    email = roh.lower()
     if any(z.isspace() or not z.isprintable() for z in email):
         return ""
     return email
@@ -217,7 +222,7 @@ async def _einsteigen(
     # Nur die hinterlegte Adresse aus der Auskunft, nie die Adresse im Ausweis.
     email = _adresse(auskunft)
     if not email:
-        _abgelehnt("keine_adresse")
+        _abgelehnt("keine_adresse" if auskunft.subjekt.startswith("member:") else "schluessel")
         return _seite(status.HTTP_403_FORBIDDEN, *_KEIN_KONTO, web_url)
 
     org = await resolve_org(org_slug, db_session)
@@ -233,6 +238,10 @@ async def _einsteigen(
         _abgelehnt("kein_konto" if not treffer else "mehrere_konten")
         return _seite(status.HTTP_403_FORBIDDEN, *_KEIN_KONTO, web_url)
     user = treffer[0]
+    if not isinstance(user.email, str) or not user.email.isascii():
+        # Postgres lower() kann eine gespeicherte Doppelgaenger-Adresse auf ASCII falten.
+        _abgelehnt("konto_nicht_ascii")
+        return _seite(status.HTTP_403_FORBIDDEN, *_KEIN_KONTO, web_url)
     mitglied = (
         await db_session.execute(
             select(UserOrganization).where(
