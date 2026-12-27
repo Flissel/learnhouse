@@ -120,7 +120,12 @@ export function KursuebersichtAnsicht({ orgslug, bereich, zustand, oeffnen, onOe
         {zeigeVerwaltung && daten ? (
           <>
             <a className={textLink} href={learningHref}>Zur Kursübersicht</a>
-            <Verwaltung accessToken={accessToken} kurse={daten.kurse} rollen={daten.rollen} />
+            <Verwaltung
+              accessToken={accessToken}
+              kurse={daten.kurse}
+              rollen={daten.rollen}
+              verwaltbareKurse={daten.verwaltbare_kurse}
+            />
           </>
         ) : (
           <>

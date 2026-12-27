@@ -137,9 +137,17 @@ class AnbieterRolleRead(BaseModel):
     rolle: RollenName
 
 
+class VerwaltbarerKursRead(BaseModel):
+    course_uuid: str
+    titel: str
+    org_id: int
+
+
 class KursuebersichtRead(BaseModel):
     kurse: list[KursRead]
     rollen: list[AnbieterRolleRead]
+    # Choice for "Gruppe anlegen"; may name courses the person cannot open herself.
+    verwaltbare_kurse: list[VerwaltbarerKursRead]
 
 
 @router.get("/verwaltung/kursuebersicht", response_model=KursuebersichtRead)
@@ -150,6 +158,7 @@ async def get_kursuebersicht(
 ) -> KursuebersichtRead:
     kurse = await dienst.kurse_der_person(request, db_session, user)
     rollen = await dienst.rollen_der_person(db_session, user)
+    verwaltbar = await dienst.verwaltbare_kurse(db_session, user)
     return KursuebersichtRead(
         kurse=[KursRead(course_id=k.course_id, course_uuid=k.course_uuid, titel=k.titel,
                         gruppen=[GruppeKurzRead(id=g.id, name=g.name) for g in k.gruppen],
@@ -157,6 +166,8 @@ async def get_kursuebersicht(
                for k in kurse],
         rollen=[AnbieterRolleRead(org_id=r.org_id, org_name=r.org_name, rolle=_ROLLEN_NAME[r.rolle])
                 for r in rollen],
+        verwaltbare_kurse=[VerwaltbarerKursRead(course_uuid=k.course_uuid, titel=k.titel, org_id=k.org_id)
+                           for k in verwaltbar],
     )
 
 

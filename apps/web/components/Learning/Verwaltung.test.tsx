@@ -12,6 +12,7 @@ import {
   type AktiverLink,
   type AnbieterRolle,
   type Kurs,
+  type VerwaltbarerKurs,
 } from '@/services/learning/verwaltung'
 import Verwaltung, { GruppenListe, LinkAnzeige, PersonenListe } from './Verwaltung'
 
@@ -69,6 +70,25 @@ describe('Verwaltung', () => {
     expect(root).not.toContain('value="course_kurs-a"')
   })
 
+  test('Gruppe anlegen nimmt die verwaltbaren Kurse, ohne das Feld (ältere API) die eigenen', () => {
+    const verwaltbar: VerwaltbarerKurs[] = [
+      { course_uuid: 'course_kurs-a', titel: 'Bruchrechnen', org_id: 1 },
+      { course_uuid: 'course_kurs-c', titel: 'Privat mit Gruppe', org_id: 1 },
+      { course_uuid: 'course_kurs-b', titel: 'Geometrie', org_id: 2 },
+    ]
+    const html = renderToStaticMarkup(<Verwaltung kurse={kurse} rollen={rollen} verwaltbareKurse={verwaltbar} />)
+    expect(html).toContain('value="course_kurs-a"')
+    expect(html).toContain('value="course_kurs-c"')
+    expect(html).not.toContain('course_kurs-b')
+
+    // An empty list is an answer, not a missing field.
+    const leer = renderToStaticMarkup(<Verwaltung kurse={kurse} rollen={rollen} verwaltbareKurse={[]} />)
+    expect(leer).not.toContain('course_kurs-a')
+
+    const alt = renderToStaticMarkup(<Verwaltung kurse={kurse} rollen={rollen} />)
+    expect(alt).toContain('value="course_kurs-a"')
+  })
+
   test('mit Teilnehmerrolle rendert die Verwaltung nichts', () => {
     const html = renderToStaticMarkup(
       <Verwaltung kurse={kurse} rollen={[{ org_id: 1, org_name: 'Anbieter A', rolle: 'teilnehmend' }]} />,
@@ -83,6 +103,18 @@ describe('Verwaltung', () => {
 
     const { org_id: _ohne, ...ohneAnbieter } = kurse[0]
     antwortet(200, { kurse: [ohneAnbieter], rollen })
+    await expect(kursuebersichtLaden('zugang')).rejects.toThrow()
+  })
+
+  test('die Kursübersicht liest die verwaltbaren Kurse, auch ohne das Feld (ältere API)', async () => {
+    const verwaltbar = { course_uuid: 'course_kurs-c', titel: 'Privat mit Gruppe', org_id: 1 }
+    antwortet(200, { kurse, rollen, verwaltbare_kurse: [verwaltbar] })
+    expect((await kursuebersichtLaden('zugang')).verwaltbare_kurse).toEqual([verwaltbar])
+
+    antwortet(200, { kurse, rollen })
+    expect((await kursuebersichtLaden('zugang')).verwaltbare_kurse).toBeUndefined()
+
+    antwortet(200, { kurse, rollen, verwaltbare_kurse: [{ course_uuid: 'course_kurs-c' }] })
     await expect(kursuebersichtLaden('zugang')).rejects.toThrow()
   })
 

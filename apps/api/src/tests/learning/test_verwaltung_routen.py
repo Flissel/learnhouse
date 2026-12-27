@@ -172,9 +172,38 @@ async def test_kursuebersicht_zeigt_kurse_und_rollen(db, org, leute, kurs_a, kur
         "kurse": [{"course_id": _course_id(kurs_a), "course_uuid": kurs_a.course_uuid, "titel": "Kurs A",
                    "gruppen": [], "org_id": org.id}],
         "rollen": [{"org_id": org.id, "org_name": "Test Org", "rolle": "teilnehmend"}],
+        "verwaltbare_kurse": [],
     }
     # Root sees every provider as root.
     assert {(r["org_id"], r["rolle"]) for r in root.json()["rollen"]} == {(1, "root"), (2, "root")}
+
+
+async def test_kursuebersicht_nennt_verwaltbare_kurse(
+    db, org, leute, kurs_a, kurs_gruppe, kurs_intern, kurs_b, lernmodus
+) -> None:
+    """A Kursleiter outside the group cannot open the private course, but may add another group to it."""
+    _, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_gruppe.course_uuid, "Montag")
+    await link_einloesen(db, token, leute["person_a"])
+    wer = _Wer()
+    async with _client(db, wer) as client:
+        wer.user = leute["leiter_a"]
+        leiter = (await client.get("/api/v1/learning/verwaltung/kursuebersicht")).json()
+        neu = await client.post("/api/v1/learning/verwaltung/gruppen",
+                                json={"org_id": org.id, "course_uuid": kurs_gruppe.course_uuid, "name": "Dienstag"})
+        uebergabe = await client.post("/api/v1/learning/uebergabe", json={"course_id": _course_id(kurs_gruppe)})
+        wer.user = leute["person_a"]
+        teilnehmend = (await client.get("/api/v1/learning/verwaltung/kursuebersicht")).json()
+
+    assert [k["titel"] for k in leiter["kurse"]] == ["Kurs A"]
+    # Neither the unpublished course nor the other provider's.
+    assert leiter["verwaltbare_kurse"] == [
+        {"course_uuid": kurs_a.course_uuid, "titel": "Kurs A", "org_id": org.id},
+        {"course_uuid": kurs_gruppe.course_uuid, "titel": "Kurs Gruppe", "org_id": org.id},
+    ]
+    assert neu.status_code == 200
+    assert uebergabe.status_code == 403
+    assert [k["titel"] for k in teilnehmend["kurse"]] == ["Kurs A", "Kurs Gruppe"]
+    assert teilnehmend["verwaltbare_kurse"] == []
 
 
 async def test_kursuebersicht_nennt_anbieter_je_kurs(db, org, org2, leute, kurs_a, kurs_b, lernmodus) -> None:

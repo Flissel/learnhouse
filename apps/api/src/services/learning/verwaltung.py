@@ -133,6 +133,15 @@ class KursEintrag:
 
 
 @dataclass(frozen=True)
+class VerwaltbarerKurs:
+    """A course the person may create groups for; it does not say that she may open it."""
+
+    course_uuid: str
+    titel: str
+    org_id: int
+
+
+@dataclass(frozen=True)
 class GruppePerson:
     mitglied: bool
     offen: bool
@@ -705,28 +714,19 @@ async def _darf_kurs_oeffnen(request: Request, db: AsyncSession, person: PublicU
     return entscheidung.allowed
 
 
-async def kurse_der_person(
-    request: Request, db: AsyncSession, user: Person, org_id: int | None = None
-) -> list[KursEintrag]:
-    """The one place that decides which courses a person may open in the learning area.
+async def _anbieter_ids(db: AsyncSession, user_id: int) -> set[int]:
+    return set(
+        (
+            await db.execute(select(UserOrganization.org_id).where(UserOrganization.user_id == user_id))
+        ).scalars().all()
+    )
 
-    Candidates are the courses of all her providers (or only of ``org_id``) that are published or
-    assigned to one of her groups; of these she gets the ones whose course page she may open.
-    ``user`` need not be the person of ``request`` (the Lern-Hülle asks through the service route)."""
-    user_id = user.id
-    mitgliedschaften = select(UserOrganization.org_id).where(UserOrganization.user_id == user_id)
-    if org_id is not None:
-        mitgliedschaften = mitgliedschaften.where(UserOrganization.org_id == org_id)
-    org_ids = set((await db.execute(mitgliedschaften)).scalars().all())
-    if not org_ids:
-        return []
-    konto = (await db.execute(select(User).where(User.id == user_id))).scalars().first()
-    if konto is None:
-        return []
-    # Root counts only as stored in the database, and the check recognises it only on a ``PublicUser``.
-    # One object for all courses: the check keeps its answers per request and per this very object.
-    person = PublicUser(**konto.model_dump())
 
+async def _kurs_kandidaten(
+    db: AsyncSession, user_id: int, org_ids: set[int]
+) -> list[tuple[str, Course, list[GruppeKurz]]]:
+    """Learning courses of these providers that are published or assigned to one of the person's groups:
+    the Learning id, the course and her groups for it. No statement about who may open them."""
     gruppen: dict[int, list[GruppeKurz]] = {}
     for course_pk, gruppe_id, gruppenname in (
         await db.execute(
@@ -747,12 +747,39 @@ async def kurse_der_person(
         )
     ).scalars().all()
 
-    eintraege: list[KursEintrag] = []
+    kandidaten: list[tuple[str, Course, list[GruppeKurz]]] = []
     for kurs in kurse:
         try:
             course_id = _course_id(kurs)
         except HTTPException:  # not a Learning course (no stable uuid): not offered
             continue
+        kandidaten.append((course_id, kurs, sorted(gruppen.get(int(kurs.id), []), key=lambda g: (g.name, g.id))))
+    return kandidaten
+
+
+async def kurse_der_person(
+    request: Request, db: AsyncSession, user: Person, org_id: int | None = None
+) -> list[KursEintrag]:
+    """The one place that decides which courses a person may open in the learning area.
+
+    Candidates are the courses of all her providers (or only of ``org_id``) that are published or
+    assigned to one of her groups; of these she gets the ones whose course page she may open.
+    ``user`` need not be the person of ``request`` (the Lern-Hülle asks through the service route)."""
+    user_id = user.id
+    org_ids = await _anbieter_ids(db, user_id)
+    if org_id is not None:
+        org_ids &= {org_id}
+    if not org_ids:
+        return []
+    konto = (await db.execute(select(User).where(User.id == user_id))).scalars().first()
+    if konto is None:
+        return []
+    # Root counts only as stored in the database, and the check recognises it only on a ``PublicUser``.
+    # One object for all courses: the check keeps its answers per request and per this very object.
+    person = PublicUser(**konto.model_dump())
+
+    eintraege: list[KursEintrag] = []
+    for course_id, kurs, gruppen in await _kurs_kandidaten(db, user_id, org_ids):
         if not await _darf_kurs_oeffnen(request, db, person, kurs.course_uuid):
             continue
         eintraege.append(
@@ -760,11 +787,30 @@ async def kurse_der_person(
                 course_id=course_id,
                 course_uuid=kurs.course_uuid,
                 titel=kurs.name,
-                gruppen=sorted(gruppen.get(int(kurs.id), []), key=lambda g: (g.name, g.id)),
+                gruppen=gruppen,
                 org_id=int(kurs.org_id),
             )
         )
     return eintraege
+
+
+async def verwaltbare_kurse(db: AsyncSession, user: Person) -> list[VerwaltbarerKurs]:
+    """Courses the administration offers for a new group, by the role rule of ``gruppe_anlegen``.
+
+    Same candidates as ``kurse_der_person`` but without the course page's check: a Kursleiter may add a
+    group to a private course she cannot open. Only providers the person belongs to, also for Root."""
+    user_id = user.id
+    org_ids: set[int] = set()
+    for org_id in await _anbieter_ids(db, user_id):
+        try:
+            await _darf_verwalten(db, user_id, org_id)
+        except Verweigert:
+            continue
+        org_ids.add(org_id)
+    return [
+        VerwaltbarerKurs(course_uuid=kurs.course_uuid, titel=kurs.name, org_id=int(kurs.org_id))
+        for _, kurs, _ in await _kurs_kandidaten(db, user_id, org_ids)
+    ]
 
 
 async def gruppe_person(db: AsyncSession, gruppe_id: int, user: Person) -> GruppePerson | None:

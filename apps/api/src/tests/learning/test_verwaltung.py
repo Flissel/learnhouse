@@ -30,6 +30,7 @@ from src.services.learning.verwaltung import (
     ROOT_BLEIBT,
     LinkUngueltig,
     Rolle,
+    VerwaltbarerKurs,
     Verweigert,
     gruppe_anlegen,
     gruppe_schliessen,
@@ -40,6 +41,7 @@ from src.services.learning.verwaltung import (
     link_zurueckziehen,
     person_entfernen,
     rolle_von,
+    verwaltbare_kurse,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -349,7 +351,7 @@ async def test_token_wird_nur_als_hash_gespeichert(db, org, leute) -> None:
     assert t not in repr(gespeichert.__dict__)
 
 
-def _titel(kurse: list[KursEintrag]) -> list[str]:
+def _titel(kurse: list[KursEintrag] | list[VerwaltbarerKurs]) -> list[str]:
     return [k.titel for k in kurse]
 
 
@@ -399,6 +401,41 @@ async def test_unveroeffentlichter_kurs_mit_gruppe_wie_kursseite(db, org, leute,
     await link_einloesen(db, token, admin_a)
     assert await kurse_der_person(mock_request, db, mitglied) == []
     assert _titel(await kurse_der_person(mock_request, db, admin_a)) == ["Kurs Intern"]
+
+
+async def test_verwaltbare_kurse_wie_gruppe_anlegen(
+    db, org, org2, leute, kurs_a, kurs_gruppe, kurs_intern, kurs_b, mock_request
+) -> None:
+    """Whoever may create groups keeps the choice of courses, also of those she may not open herself."""
+    root, admin_a, leiter_a, person_a = (leute[n] for n in ("root", "admin_a", "leiter_a", "person_a"))
+    ohne_kennung = Course(id=105, name="Kurs ohne Kennung", public=False, published=True, open_to_contributors=False,
+                          org_id=org.id, course_uuid="course_alt", creation_date="", update_date="")
+    db.add(ohne_kennung)
+    await db.commit()
+    _, token = await gruppe_anlegen(db, leiter_a, org.id, kurs_gruppe.course_uuid, "Montag")
+    await link_einloesen(db, token, person_a)
+    _, token_intern = await gruppe_anlegen(db, leiter_a, org.id, kurs_intern.course_uuid, "Intern")
+
+    assert _titel(await kurse_der_person(mock_request, db, leiter_a)) == ["Kurs A"]
+    angeboten = await verwaltbare_kurse(db, leiter_a)
+    assert [(k.course_uuid, k.titel, k.org_id) for k in angeboten] == [
+        (kurs_a.course_uuid, "Kurs A", org.id), (kurs_gruppe.course_uuid, "Kurs Gruppe", org.id)]
+    for kurs in angeboten:  # nothing offered that the server then refuses
+        await gruppe_anlegen(db, leiter_a, kurs.org_id, kurs.course_uuid, "Dienstag")
+    assert _titel(await verwaltbare_kurse(db, admin_a)) == ["Kurs A", "Kurs Gruppe"]
+    assert _titel(await verwaltbare_kurse(db, leute["leiter_b"])) == ["Kurs B"]
+    assert await verwaltbare_kurse(db, person_a) == await verwaltbare_kurse(db, leute["neu"]) == []
+
+    # Root: the providers she belongs to, as before. An unpublished course only through an own group.
+    assert await verwaltbare_kurse(db, root) == []
+    await _mitglied(db, root.id, org.id)
+    assert _titel(await verwaltbare_kurse(db, root)) == ["Kurs A", "Kurs Gruppe"]
+    await link_einloesen(db, token_intern, leiter_a)
+    assert _titel(await verwaltbare_kurse(db, leiter_a)) == ["Kurs A", "Kurs Gruppe", "Kurs Intern"]
+
+    # Kursleiter here, Teilnehmende there: only the provider she manages.
+    await _mitglied(db, leiter_a.id, org2.id)
+    assert _titel(await verwaltbare_kurse(db, leiter_a)) == ["Kurs A", "Kurs Gruppe", "Kurs Intern"]
 
 
 async def test_filter_nach_organisation(db, org, org2, leute, kurs_a, kurs_b, mock_request) -> None:

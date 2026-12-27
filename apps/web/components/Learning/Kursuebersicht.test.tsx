@@ -156,6 +156,21 @@ describe('Kursübersicht', () => {
     expect(ansicht(admin, 'verwaltung')).toContain('data-testid="verwaltung"')
   })
 
+  test('verwaltbare Kurse stehen nur in der Verwaltung, nicht unter "Meine Kurse"', () => {
+    const daten = {
+      kurse: [kursAllein], rollen: admin,
+      verwaltbare_kurse: [{ course_uuid: 'course_kurs-c', titel: 'Privat mit Gruppe', org_id: 1 }],
+    }
+    const seite = (bereich: 'kurse' | 'verwaltung') => renderToStaticMarkup(
+      <KursuebersichtAnsicht
+        bereich={bereich} oeffnen={{}} onOeffnen={() => undefined} orgslug="anbieter-a" zustand={{ art: 'bereit', daten }}
+      />,
+    )
+
+    expect(seite('verwaltung')).toContain('value="course_kurs-c"')
+    expect(seite('kurse')).not.toContain('Privat mit Gruppe')
+  })
+
   test('die Leiste zeigt "Verwaltung" nur mit eigener Adresse', () => {
     const ohne = renderToStaticMarkup(<SpaceRail coursesHref="/courses" learningHref="/learning" />)
     const mit = renderToStaticMarkup(

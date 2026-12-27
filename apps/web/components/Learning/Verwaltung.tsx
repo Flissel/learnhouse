@@ -20,10 +20,13 @@ import {
   type LinkErzeugt,
   type Person,
   type Rolle,
+  type VerwaltbarerKurs,
 } from '@/services/learning/verwaltung'
 
 interface VerwaltungProps {
   kurse: Kurs[]
+  /** Choice for "Gruppe anlegen"; without it (older API) the person's own courses. */
+  verwaltbareKurse?: VerwaltbarerKurs[]
   rollen: AnbieterRolle[]
   accessToken?: string
 }
@@ -176,7 +179,7 @@ export default function Verwaltung(props: VerwaltungProps) {
   return <VerwaltungInhalt {...props} />
 }
 
-function VerwaltungInhalt({ kurse, rollen, accessToken }: VerwaltungProps) {
+function VerwaltungInhalt({ kurse, verwaltbareKurse = kurse, rollen, accessToken }: VerwaltungProps) {
   const anbieter = verwaltbareAnbieter(rollen)
   const [orgId, setOrgId] = useState<number | null>(anbieter[0]?.org_id ?? null)
 
@@ -185,7 +188,7 @@ function VerwaltungInhalt({ kurse, rollen, accessToken }: VerwaltungProps) {
   const [ladeFehler, setLadeFehler] = useState<string | null>(null)
 
   // A group belongs to one provider: only that provider's courses are offered.
-  const kurseDesAnbieters = kurse.filter((kurs) => kurs.org_id === orgId)
+  const kurseDesAnbieters = verwaltbareKurse.filter((kurs) => kurs.org_id === orgId)
   const [kursWahl, setKursUuid] = useState('')
   const kursUuid = kurseDesAnbieters.some((kurs) => kurs.course_uuid === kursWahl)
     ? kursWahl

@@ -35,6 +35,9 @@ export interface Kurs {
   org_id: number
 }
 
+/** A course the person may create groups for; she may not be allowed to open it herself. */
+export type VerwaltbarerKurs = Pick<Kurs, 'course_uuid' | 'titel' | 'org_id'>
+
 export interface AnbieterRolle {
   org_id: number
   org_name: string
@@ -44,6 +47,8 @@ export interface AnbieterRolle {
 export interface Kursuebersicht {
   kurse: Kurs[]
   rollen: AnbieterRolle[]
+  /** Choice for "Gruppe anlegen"; missing with an older API. */
+  verwaltbare_kurse?: VerwaltbarerKurs[]
 }
 
 export interface LinkErzeugt {
@@ -209,6 +214,10 @@ function istKurs(value: unknown): value is Kurs {
     && istString(value.titel) && Array.isArray(value.gruppen) && value.gruppen.every(istKursGruppe) && istZahl(value.org_id)
 }
 
+function istVerwaltbarerKurs(value: unknown): value is VerwaltbarerKurs {
+  return isRecord(value) && istString(value.course_uuid) && istString(value.titel) && istZahl(value.org_id)
+}
+
 function istAnbieterRolle(value: unknown): value is AnbieterRolle {
   return isRecord(value) && istZahl(value.org_id) && istString(value.org_name) && istRolle(value.rolle)
 }
@@ -278,6 +287,8 @@ export async function kursuebersichtLaden(accessToken?: string): Promise<Kursueb
   return {
     kurse: erwarteListe(data.kurse, istKurs),
     rollen: erwarteListe(data.rollen, istAnbieterRolle),
+    verwaltbare_kurse:
+      data.verwaltbare_kurse === undefined ? undefined : erwarteListe(data.verwaltbare_kurse, istVerwaltbarerKurs),
   }
 }
 
