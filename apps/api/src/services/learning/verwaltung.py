@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from enum import IntEnum
 from uuid import uuid4
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,6 +40,7 @@ from src.db.usergroup_resources import UserGroupResource
 from src.db.usergroup_user import UserGroupUser
 from src.db.usergroups import UserGroup
 from src.db.users import PublicUser, User
+from src.security.rbac import AccessAction, AccessContext, check_resource_access
 from src.services.learning.kurs_kennung import _course_id
 
 LINK_ABGELAUFEN = "Dieser Einladungslink ist abgelaufen."
@@ -691,16 +692,40 @@ async def personen_des_anbieters(db: AsyncSession, akteur: Person, org_id: int) 
     ]
 
 
-async def kurse_der_person(db: AsyncSession, user: Person) -> list[KursEintrag]:
-    """Courses of all the person's providers: published, or assigned to one of her groups."""
+async def _darf_kurs_oeffnen(request: Request, db: AsyncSession, person: PublicUser, course_uuid: str) -> bool:
+    """The course page's own check (``get_course``). Only ``HTTPException`` means "no access", which
+    includes a provider's sign-in and two-factor rules; any other error is an outage and passes through."""
+    try:
+        entscheidung = await check_resource_access(
+            request, db, person, course_uuid, AccessAction.READ,
+            context=AccessContext.DASHBOARD, raise_on_deny=False,
+        )
+    except HTTPException:
+        return False
+    return entscheidung.allowed
+
+
+async def kurse_der_person(
+    request: Request, db: AsyncSession, user: Person, org_id: int | None = None
+) -> list[KursEintrag]:
+    """The one place that decides which courses a person may open in the learning area.
+
+    Candidates are the courses of all her providers (or only of ``org_id``) that are published or
+    assigned to one of her groups; of these she gets the ones whose course page she may open.
+    ``user`` need not be the person of ``request`` (the Lern-Hülle asks through the service route)."""
     user_id = user.id
-    org_ids = set(
-        (
-            await db.execute(select(UserOrganization.org_id).where(UserOrganization.user_id == user_id))
-        ).scalars().all()
-    )
+    mitgliedschaften = select(UserOrganization.org_id).where(UserOrganization.user_id == user_id)
+    if org_id is not None:
+        mitgliedschaften = mitgliedschaften.where(UserOrganization.org_id == org_id)
+    org_ids = set((await db.execute(mitgliedschaften)).scalars().all())
     if not org_ids:
         return []
+    konto = (await db.execute(select(User).where(User.id == user_id))).scalars().first()
+    if konto is None:
+        return []
+    # Root counts only as stored in the database, and the check recognises it only on a ``PublicUser``.
+    # One object for all courses: the check keeps its answers per request and per this very object.
+    person = PublicUser(**konto.model_dump())
 
     gruppen: dict[int, list[GruppeKurz]] = {}
     for course_pk, gruppe_id, gruppenname in (
@@ -727,6 +752,8 @@ async def kurse_der_person(db: AsyncSession, user: Person) -> list[KursEintrag]:
         try:
             course_id = _course_id(kurs)
         except HTTPException:  # not a Learning course (no stable uuid): not offered
+            continue
+        if not await _darf_kurs_oeffnen(request, db, person, kurs.course_uuid):
             continue
         eintraege.append(
             KursEintrag(

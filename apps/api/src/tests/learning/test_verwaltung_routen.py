@@ -49,6 +49,7 @@ from src.tests.learning.test_bootstrap import (
 from src.tests.learning.test_verwaltung import (  # noqa: F401  (fixtures)
     kurs_a,
     kurs_b,
+    kurs_gruppe,
     kurs_intern,
     leute,
     org2,
@@ -564,48 +565,101 @@ async def test_einloesen_gruppenlink_url_mit_gruppe(db, org, leute, kurs_a, lern
     assert url.startswith(HUELLE + "/lernen/uebergabe/") and url.endswith(f"?gruppe={gid}")
 
 
-async def test_kursuebersicht_gruppen_mit_id(db, org, leute, kurs_intern, lernmodus) -> None:
-    gruppe, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_intern.course_uuid, "Montag")
+async def test_kursuebersicht_gruppen_mit_id(db, org, leute, kurs_gruppe, lernmodus) -> None:
+    gruppe, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_gruppe.course_uuid, "Montag")
     await link_einloesen(db, token, leute["person_a"])
     wer = _Wer()
     wer.user = leute["person_a"]
     async with _client(db, wer) as client:
         uebersicht = await client.get("/api/v1/learning/verwaltung/kursuebersicht")
 
-    intern = [k for k in uebersicht.json()["kurse"] if k["titel"] == "Kurs Intern"]
-    assert intern[0]["gruppen"] == [{"id": gruppe.id, "name": "Montag"}]
+    eintrag = [k for k in uebersicht.json()["kurse"] if k["titel"] == "Kurs Gruppe"]
+    assert eintrag[0]["gruppen"] == [{"id": gruppe.id, "name": "Montag"}]
 
 
-async def test_uebergabe_mit_gruppe_url_traegt_gruppe(db, org, leute, kurs_intern, lernmodus) -> None:
-    gruppe, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_intern.course_uuid, "Montag")
+async def test_uebergabe_mit_gruppe_url_traegt_gruppe(db, org, leute, kurs_gruppe, lernmodus) -> None:
+    gruppe, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_gruppe.course_uuid, "Montag")
     await link_einloesen(db, token, leute["person_a"])
     wer = _Wer()
     wer.user = leute["person_a"]
     async with _client(db, wer) as client:
         antwort = await client.post("/api/v1/learning/uebergabe",
-                                    json={"course_id": _course_id(kurs_intern), "gruppe_id": gruppe.id})
+                                    json={"course_id": _course_id(kurs_gruppe), "gruppe_id": gruppe.id})
 
     assert antwort.status_code == 200
     url = antwort.json()["url"]
     assert url.endswith(f"?gruppe={gruppe.id}")
     roh = _token_aus(url.split("?")[0], HUELLE + "/lernen/uebergabe/")
     assert read_uebergabe_token(roh, key=SERVICE_KEY) == (
-        await actor_von(db, leute["person_a"]), _course_id(kurs_intern))
+        await actor_von(db, leute["person_a"]), _course_id(kurs_gruppe))
 
 
-async def test_uebergabe_fremde_gruppe_403(db, org, leute, kurs_a, kurs_intern, lernmodus) -> None:
-    gruppe, _ = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_intern.course_uuid, "Montag")
-    andere, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_intern.course_uuid, "Dienstag")
+async def test_uebergabe_fremde_gruppe_403(db, org, leute, kurs_a, kurs_gruppe, lernmodus) -> None:
+    gruppe, _ = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_gruppe.course_uuid, "Montag")
+    andere, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_gruppe.course_uuid, "Dienstag")
     await link_einloesen(db, token, leute["person_a"])
     wer = _Wer()
     wer.user = leute["person_a"]
     async with _client(db, wer) as client:
         kein_mitglied = await client.post("/api/v1/learning/uebergabe",
-                                          json={"course_id": _course_id(kurs_intern), "gruppe_id": gruppe.id})
+                                          json={"course_id": _course_id(kurs_gruppe), "gruppe_id": gruppe.id})
         falscher_kurs = await client.post("/api/v1/learning/uebergabe",
                                           json={"course_id": _course_id(kurs_a), "gruppe_id": andere.id})
         unbekannt = await client.post("/api/v1/learning/uebergabe",
-                                      json={"course_id": _course_id(kurs_intern), "gruppe_id": 99999})
+                                      json={"course_id": _course_id(kurs_gruppe), "gruppe_id": 99999})
 
     assert kein_mitglied.status_code == falscher_kurs.status_code == unbekannt.status_code == 403
     assert kein_mitglied.json() == {"detail": NICHT_ERLAUBT}
+
+
+async def test_drei_wege_dieselbe_entscheidung(db, org, leute, kurs_gruppe, lernmodus) -> None:
+    """Overview, hand-over and the Lern-Hülle's question answer alike: no for outsiders, yes for members."""
+    person = leute["person_a"]
+    _, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_gruppe.course_uuid, "Montag")
+    actor = await actor_von(db, person)
+    kurs = {"course_id": _course_id(kurs_gruppe)}
+    wer = _Wer()
+    wer.user = person
+    async with _client(db, wer) as client:
+        async def drei_wege():
+            return (
+                await client.get("/api/v1/learning/verwaltung/kursuebersicht"),
+                await client.post("/api/v1/learning/uebergabe", json=kurs),
+                await client.get(f"/api/v1/learning/personen/{actor}/kurse", headers={SERVICE_HEADER: SERVICE_KEY}),
+            )
+
+        uebersicht, uebergabe, dienstroute = await drei_wege()
+        await link_einloesen(db, token, person)
+        als_mitglied = await drei_wege()
+
+    assert uebersicht.json()["kurse"] == []
+    assert uebergabe.status_code == 403 and "url" not in uebergabe.json()
+    assert dienstroute.status_code == 200 and dienstroute.json() == {"kurse": []}
+    assert [a.status_code for a in als_mitglied] == [200, 200, 200]
+    assert [k["titel"] for k in als_mitglied[0].json()["kurse"]] == ["Kurs Gruppe"]
+    assert als_mitglied[2].json() == {"kurse": [{**kurs, "titel": "Kurs Gruppe"}]}
+
+
+async def test_einladung_ohne_kursrecht_ohne_link(db, org, leute, kurs_intern, lernmodus) -> None:
+    """The redemption stands, but an unpublished course gets no hand-over link."""
+    gruppe, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_intern.course_uuid, "Montag")
+    wer = _Wer()
+    wer.user = leute["neu"]
+    async with _client(db, wer) as client:
+        angenommen = await client.post(f"/api/v1/learning/einladung/{token}/annehmen")
+
+    assert angenommen.status_code == 200 and angenommen.json()["uebergabe_url"] is None
+    assert angenommen.json()["gruppe_id"] == gruppe.id
+    assert await rolle_von(db, leute["neu"], org.id) is Rolle.TEILNEHMEND
+
+
+async def test_einladung_konto_mit_gruppe_gibt_uebergabe(db, org, leute, kurs_gruppe, lernmodus) -> None:
+    gruppe, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_gruppe.course_uuid, "Montag")
+    async with _client(db, _Wer()) as client:
+        with _ohne_nebenwirkungen():
+            konto = await client.post(f"/api/v1/learning/einladung/{token}/konto",
+                                      json={"email": "person-h@example.com", "username": "person-h",
+                                            "password": PASSWORT})
+
+    assert konto.status_code == 200
+    assert konto.json()["uebergabe_url"].endswith(f"?gruppe={gruppe.id}")

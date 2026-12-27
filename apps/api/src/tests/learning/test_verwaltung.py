@@ -6,6 +6,7 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import func, select
 
 from src.db.courses.courses import Course
@@ -32,6 +33,7 @@ from src.services.learning.verwaltung import (
     Verweigert,
     gruppe_anlegen,
     gruppe_schliessen,
+    KursEintrag,
     kurse_der_person,
     link_einloesen,
     link_erzeugen,
@@ -117,6 +119,12 @@ async def kurs_intern(db, org) -> Course:
 @pytest.fixture
 async def kurs_entwurf(db, org) -> Course:
     return await _kurs(db, 103, org.id, "Kurs Entwurf", 3, published=False)
+
+
+@pytest.fixture
+async def kurs_gruppe(db, org) -> Course:
+    """Published but private: with a group, only its members may open the course page."""
+    return await _kurs(db, 104, org.id, "Kurs Gruppe", 5, published=True)
 
 
 @pytest.fixture
@@ -341,27 +349,110 @@ async def test_token_wird_nur_als_hash_gespeichert(db, org, leute) -> None:
     assert t not in repr(gespeichert.__dict__)
 
 
-async def test_kurse_der_person(db, org, org2, leute, kurs_a, kurs_intern, kurs_entwurf, kurs_b) -> None:
+def _titel(kurse: list[KursEintrag]) -> list[str]:
+    return [k.titel for k in kurse]
+
+
+async def _mitglied(db, user_id: int, org_id: int, role_id: int = 4) -> None:
+    now = str(datetime.now())
+    db.add(UserOrganization(user_id=user_id, org_id=org_id, role_id=role_id, creation_date=now, update_date=now))
+    await db.commit()
+
+
+async def test_kurse_der_person(
+    db, org, org2, leute, kurs_a, kurs_gruppe, kurs_entwurf, kurs_b, mock_request
+) -> None:
     person_a, leiter_a = leute["person_a"], leute["leiter_a"]
-    g, t = await gruppe_anlegen(db, leiter_a, org.id, kurs_intern.course_uuid, "Montag")
+    g, t = await gruppe_anlegen(db, leiter_a, org.id, kurs_gruppe.course_uuid, "Montag")
     await link_einloesen(db, t, person_a)
 
-    kurse = await kurse_der_person(db, person_a)
+    kurse = await kurse_der_person(mock_request, db, person_a)
     assert [(k.course_id, k.course_uuid, k.titel, [(x.id, x.name) for x in k.gruppen]) for k in kurse] == [
         (_course_id(kurs_a), kurs_a.course_uuid, "Kurs A", []),
-        (_course_id(kurs_intern), kurs_intern.course_uuid, "Kurs Intern", [(g.id, "Montag")]),
+        (_course_id(kurs_gruppe), kurs_gruppe.course_uuid, "Kurs Gruppe", [(g.id, "Montag")]),
     ]
     # Another provider's courses are never listed; without a group, unpublished stays hidden.
     assert [k.org_id for k in kurse] == [org.id, org.id]
-    assert [(k.titel, k.org_id) for k in await kurse_der_person(db, leute["leiter_b"])] == [("Kurs B", org2.id)]
-    assert [k.titel for k in await kurse_der_person(db, leiter_a)] == ["Kurs A"]
-    assert await kurse_der_person(db, leute["neu"]) == []
+    kurse_b = await kurse_der_person(mock_request, db, leute["leiter_b"])
+    assert [(k.titel, k.org_id) for k in kurse_b] == [("Kurs B", org2.id)]
+    # A Kursleiter outside the group may not open its course either, exactly like on the course page.
+    assert _titel(await kurse_der_person(mock_request, db, leiter_a)) == ["Kurs A"]
+    assert await kurse_der_person(mock_request, db, leute["neu"]) == []
 
 
-async def test_entfernte_person_behaelt_zuordnung(db, org, leute, kurs_intern) -> None:
+async def test_privater_kurs_mit_gruppe_nur_fuer_mitglieder(db, org, leute, kurs_gruppe, mock_request) -> None:
+    """One request throughout: no answer for one person, or from before joining, is reused."""
+    person_a, admin_a, leiter_a = leute["person_a"], leute["admin_a"], leute["leiter_a"]
+    assert _titel(await kurse_der_person(mock_request, db, person_a)) == ["Kurs Gruppe"]  # no group yet
+    _, token = await gruppe_anlegen(db, leiter_a, org.id, kurs_gruppe.course_uuid, "Montag")
+    assert await kurse_der_person(mock_request, db, person_a) == []
+    assert _titel(await kurse_der_person(mock_request, db, admin_a)) == ["Kurs Gruppe"]
+    assert await kurse_der_person(mock_request, db, person_a) == []
+    await link_einloesen(db, token, person_a)
+    assert _titel(await kurse_der_person(mock_request, db, person_a)) == ["Kurs Gruppe"]
+
+
+async def test_unveroeffentlichter_kurs_mit_gruppe_wie_kursseite(db, org, leute, kurs_intern, mock_request) -> None:
+    mitglied, admin_a = leute["person_a"], leute["admin_a"]
+    _, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_intern.course_uuid, "Montag")
+    await link_einloesen(db, token, mitglied)
+    await link_einloesen(db, token, admin_a)
+    assert await kurse_der_person(mock_request, db, mitglied) == []
+    assert _titel(await kurse_der_person(mock_request, db, admin_a)) == ["Kurs Intern"]
+
+
+async def test_filter_nach_organisation(db, org, org2, leute, kurs_a, kurs_b, mock_request) -> None:
+    person = leute["person_a"]
+    await _mitglied(db, person.id, org2.id)
+    assert _titel(await kurse_der_person(mock_request, db, person)) == ["Kurs A", "Kurs B"]
+    assert _titel(await kurse_der_person(mock_request, db, person, org_id=org2.id)) == ["Kurs B"]
+    assert await kurse_der_person(mock_request, db, person, org_id=9999) == []
+    # The filter narrows; it never opens a provider the person does not belong to.
+    assert await kurse_der_person(mock_request, db, leute["leiter_b"], org_id=org.id) == []
+
+
+@pytest.mark.parametrize("regel", [
+    "src.services.orgs.mfa_policy.enforce_org_mfa_policy",
+    "src.services.orgs.auth_policy.enforce_org_auth_policy",
+])
+async def test_anmelderegel_eines_anbieters_nimmt_nur_dessen_kurse(
+    db, org, org2, leute, kurs_a, kurs_b, mock_request, monkeypatch, regel
+) -> None:
+    person = leute["person_a"]
+    await _mitglied(db, person.id, org2.id)
+
+    async def nur_org2(db_session, user_id, org_id) -> None:
+        if org_id == org2.id:
+            raise HTTPException(status_code=403, detail={"code": "REGEL"})
+
+    monkeypatch.setattr(regel, nur_org2)
+    assert _titel(await kurse_der_person(mock_request, db, person)) == ["Kurs A"]
+
+
+async def test_anderer_fehler_der_pruefung_laeuft_durch(db, org, leute, kurs_a, mock_request, monkeypatch) -> None:
+    """An outage must not look like "no access" (the Lern-Hülle tells the two apart)."""
+    async def kaputt(*_args) -> None:
+        raise RuntimeError("Datenbank weg")
+
+    monkeypatch.setattr("src.services.orgs.mfa_policy.enforce_org_mfa_policy", kaputt)
+    with pytest.raises(RuntimeError):
+        await kurse_der_person(mock_request, db, leute["person_a"])
+
+
+async def test_root_gilt_nur_laut_datenbank(db, org, leute, kurs_gruppe, mock_request) -> None:
+    root, person_a = leute["root"], leute["person_a"]
+    await _mitglied(db, root.id, org.id)
+    await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_gruppe.course_uuid, "Montag")
+    veraltet = root.model_copy(update={"is_superadmin": False})
+    behauptet = person_a.model_copy(update={"is_superadmin": True})
+    assert _titel(await kurse_der_person(mock_request, db, veraltet)) == ["Kurs Gruppe"]
+    assert await kurse_der_person(mock_request, db, behauptet) == []
+
+
+async def test_entfernte_person_behaelt_zuordnung(db, org, leute, kurs_gruppe, mock_request) -> None:
     person_a, leiter_a = leute["person_a"], leute["leiter_a"]
     kennung = await actor_von(db, person_a)
-    g, t = await gruppe_anlegen(db, leiter_a, org.id, kurs_intern.course_uuid, "Montag")
+    g, t = await gruppe_anlegen(db, leiter_a, org.id, kurs_gruppe.course_uuid, "Montag")
     await link_einloesen(db, t, person_a)
     assert await _in_gruppe(db, person_a.id, g)
 
@@ -369,7 +460,7 @@ async def test_entfernte_person_behaelt_zuordnung(db, org, leute, kurs_intern) -
 
     assert await rolle_von(db, person_a, org.id) is None
     assert not await _in_gruppe(db, person_a.id, g)
-    assert await kurse_der_person(db, person_a) == []
+    assert await kurse_der_person(mock_request, db, person_a) == []
     assert (await db.get(LearningPerson, person_a.id)).actor_id == kennung
     assert await db.get(User, person_a.id) is not None
 

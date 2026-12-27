@@ -13,6 +13,7 @@ from src.tests.learning.test_bootstrap import SERVICE_HEADER, SERVICE_KEY
 from src.tests.learning.test_verwaltung import (  # noqa: F401  (fixtures)
     kurs_a,
     kurs_b,
+    kurs_gruppe,
     kurs_intern,
     leute,
     org2,
@@ -77,8 +78,8 @@ async def test_gruppe_person_ohne_schluessel_403(db, org, leute, kurs_intern, le
     assert ohne.status_code == falsch.status_code == 403
 
 
-async def test_entfernte_person_ist_kein_mitglied(db, org, leute, kurs_intern, lernmodus) -> None:
-    gruppe, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_intern.course_uuid, "Montag")
+async def test_entfernte_person_ist_kein_mitglied(db, org, leute, kurs_gruppe, lernmodus) -> None:
+    gruppe, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_gruppe.course_uuid, "Montag")
     await link_einloesen(db, token, leute["person_a"])
     actor = await actor_von(db, leute["person_a"])
     wer = _Wer()
@@ -87,7 +88,7 @@ async def test_entfernte_person_ist_kein_mitglied(db, org, leute, kurs_intern, l
         antwort = await client.get(f"/api/v1/learning/gruppen/{gruppe.id}/personen/{actor}", headers=KEY)
         wer.user = leute["person_a"]
         uebergabe = await client.post("/api/v1/learning/uebergabe",
-                                      json={"course_id": _course_id(kurs_intern), "gruppe_id": gruppe.id})
+                                      json={"course_id": _course_id(kurs_gruppe), "gruppe_id": gruppe.id})
 
     assert antwort.status_code == 200 and antwort.json()["mitglied"] is False
     assert uebergabe.status_code == 403

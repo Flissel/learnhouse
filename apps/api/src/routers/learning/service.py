@@ -723,6 +723,7 @@ class PersonKurseRead(BaseModel):
 )
 async def get_person_kurse(
     actor_id: str,
+    request: Request,
     db_session: AsyncSession = Depends(get_db_session),
 ) -> PersonKurseRead:
     """The Hülle asks which courses this learner may open; 404 once she belongs to no provider."""
@@ -738,7 +739,7 @@ async def get_person_kurse(
     ).scalars().first()
     if mitglied is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    kurse = await kurse_der_person(db_session, person)
+    kurse = await kurse_der_person(request, db_session, person)
     return PersonKurseRead(kurse=[PersonKursRead(course_id=k.course_id, titel=k.titel) for k in kurse])
 
 

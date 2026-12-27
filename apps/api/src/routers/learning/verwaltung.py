@@ -144,10 +144,11 @@ class KursuebersichtRead(BaseModel):
 
 @router.get("/verwaltung/kursuebersicht", response_model=KursuebersichtRead)
 async def get_kursuebersicht(
+    request: Request,
     user: PublicUser = Depends(_person),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> KursuebersichtRead:
-    kurse = await dienst.kurse_der_person(db_session, user)
+    kurse = await dienst.kurse_der_person(request, db_session, user)
     rollen = await dienst.rollen_der_person(db_session, user)
     return KursuebersichtRead(
         kurse=[KursRead(course_id=k.course_id, course_uuid=k.course_uuid, titel=k.titel,
@@ -171,12 +172,13 @@ class UrlRead(BaseModel):
 @router.post("/uebergabe", response_model=UrlRead)
 async def post_uebergabe(
     payload: UebergabeWrite,
+    request: Request,
     user: PublicUser = Depends(_person),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> UrlRead:
     """A one-click link that opens this course on the person's own Lern-Hülle (120 s)."""
     basis = _basis(HUELLE_BASIS_ENV)
-    kurse = await dienst.kurse_der_person(db_session, user)
+    kurse = await dienst.kurse_der_person(request, db_session, user)
     if payload.course_id not in {k.course_id for k in kurse}:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=dienst.NICHT_ERLAUBT)
     if payload.gruppe_id is not None:
@@ -400,17 +402,20 @@ async def get_einladung(
 
 
 async def _einloesung_read(
-    db_session: AsyncSession, user: PublicUser | User, einloesung: dienst.Einloesung
+    request: Request, db_session: AsyncSession, user: PublicUser | User, einloesung: dienst.Einloesung
 ) -> EinloesungRead:
+    """The redemption stands in any case; the hand-over link needs the right to open the course."""
     url = None
     basis = os.environ.get(HUELLE_BASIS_ENV, "").strip().rstrip("/")
     if einloesung.course_id is not None and basis:
-        try:
-            url = _uebergabe_url(
-                basis, await actor_von(db_session, user), einloesung.course_id, einloesung.gruppe_id
-            )
-        except KennungVergeben:
-            url = None  # the redemption stands; the course overview reports the conflict
+        kurse = await dienst.kurse_der_person(request, db_session, user, org_id=einloesung.org_id)
+        if einloesung.course_id in {k.course_id for k in kurse}:
+            try:
+                url = _uebergabe_url(
+                    basis, await actor_von(db_session, user), einloesung.course_id, einloesung.gruppe_id
+                )
+            except KennungVergeben:
+                url = None  # the course overview reports the conflict
     return EinloesungRead(
         org_id=einloesung.org_id, rolle=_ROLLEN_NAME[einloesung.rolle], gruppe_id=einloesung.gruppe_id,
         course_id=einloesung.course_id, uebergabe_url=url,
@@ -420,6 +425,7 @@ async def _einloesung_read(
 @router.post("/einladung/{token}/annehmen", response_model=EinloesungRead)
 async def post_einladung_annehmen(
     token: str,
+    request: Request,
     user: PublicUser = Depends(_person),
     db_session: AsyncSession = Depends(get_db_session),
 ):
@@ -427,7 +433,7 @@ async def post_einladung_annehmen(
         einloesung = await dienst.link_einloesen(db_session, token, user, kapazitaet=_kapazitaet_einmal())
     except dienst.LinkUngueltig as fehler:
         return _link_ungueltig(fehler)
-    return await _einloesung_read(db_session, user, einloesung)
+    return await _einloesung_read(request, db_session, user, einloesung)
 
 
 @router.post("/einladung/{token}/konto", response_model=EinloesungRead)
@@ -489,7 +495,7 @@ async def post_einladung_konto(
     issue = await issue_session_or_challenge(db_session, konto, amr=AUTH_METHOD_PASSWORD, org_id=org_id)
     if not issue.mfa_required:  # a brand-new account has no second factor yet
         set_auth_cookies(response, issue.access_token, issue.refresh_token, request)
-    return await _einloesung_read(db_session, neu, einloesung)
+    return await _einloesung_read(request, db_session, neu, einloesung)
 
 
 # --- Providers (Root only) ------------------------------------------------------------------
