@@ -41,6 +41,8 @@ MCP_URL_ENV = "LEARNING_MCP_URL"
 _TIMEOUT_S = 660.0
 # Group capacity is read for invitations and the administration, never for a learner.
 _KAPAZITAET_ACTOR = {"actor_id": "learnhouse-gruppen", "actor_type": "system"}
+# Where a session started here comes from. Fixed by the server, never taken from the request.
+_HERKUNFT = "browser"
 
 
 class _Strict(BaseModel):
@@ -198,7 +200,8 @@ async def start_session(
         "event_type": "learning.session.start",
         "actor": actor,
         "course_id": str(UUID(course.course_uuid.removeprefix("course_"))),
-        "payload": {"course_revision": state.revision, "mode": payload.mode, "blueprint": blueprint},
+        "payload": {"course_revision": state.revision, "mode": payload.mode, "blueprint": blueprint,
+                    "herkunft": _HERKUNFT},
     }, write=True, fresh=True)
 
 
@@ -219,7 +222,7 @@ async def resume_session(
         "event_type": "learning.session.resume",
         "actor": actor,
         "course_id": str(UUID(course.course_uuid.removeprefix("course_"))),
-        "payload": {"course_revision": state.revision},
+        "payload": {"course_revision": state.revision, "herkunft": _HERKUNFT},
     }, write=False)
 
 

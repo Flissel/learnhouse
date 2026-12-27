@@ -76,6 +76,7 @@ async def test_practice_is_per_person_and_forwards_to_the_engine(db, monkeypatch
     assert event["actor"] == {"actor_id": expected_actor, "actor_type": "local_user"}
     assert event["course_id"] == course["course_id"] and event["payload"]["mode"] == "training"
     assert isinstance(event["payload"]["course_revision"], int)
+    assert event["payload"]["herkunft"] == "browser"
     assert calls[1][0] == "learning_task_answer" and calls[1][1]["expected_revision"] == 3
     # A query parameter cannot change the learner: the organisation comes from the server.
     assert calls[2][1]["actor"]["actor_id"] == expected_actor
@@ -331,7 +332,27 @@ async def test_resume_ruft_lesendes_werkzeug_mit_revision(db, monkeypatch) -> No
     assert event["actor"] == {"actor_id": f"lh-{org_id}-{owner.user_uuid}", "actor_type": "local_user"}
     assert event["course_id"] == course["course_id"]
     assert isinstance(event["payload"]["course_revision"], int)
-    assert set(event["payload"]) == {"course_revision"}
+    assert set(event["payload"]) == {"course_revision", "herkunft"}
+    assert event["payload"]["herkunft"] == "browser"
+
+
+@pytest.mark.asyncio
+async def test_browser_kann_die_herkunft_nicht_setzen(db, monkeypatch) -> None:
+    calls = []
+
+    async def fake_call(tool, event, *, write=False, fresh=False):
+        calls.append(tool)
+        return {"state": None, "result": {"session": None}, "evidence": None}
+
+    course, _, person = await _course_and_person(db, monkeypatch)
+    monkeypatch.setattr(practice, "_call", fake_call)
+    body = {"course_id": course["course_id"], "mode": "training", "herkunft": "flaeche"}
+    async with _practice_client(db, person) as client:
+        start = await client.post("/api/v1/learning/practice/sessions", json=body)
+        fortsetzen = await client.post("/api/v1/learning/practice/sessions/resume", json=body)
+
+    assert start.status_code == fortsetzen.status_code == 422
+    assert calls == []
 
 
 @pytest.mark.asyncio
