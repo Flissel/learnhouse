@@ -6,17 +6,19 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from sqlalchemy import func, select
 
 from src.db.courses.courses import Course
 from src.db.learning.teil_b import LearningGruppe, LearningLink, LearningPerson
+from src.db.resource_authors import ResourceAuthor, ResourceAuthorshipEnum, ResourceAuthorshipStatusEnum
 from src.db.roles import Role, RoleTypeEnum
 from src.db.user_organizations import UserOrganization
 from src.db.usergroup_resources import UserGroupResource
 from src.db.usergroup_user import UserGroupUser
 from src.db.usergroups import UserGroup
 from src.db.users import PublicUser, User
+from src.services.courses.courses import get_course
 from src.services.learning.kurs_kennung import _course_id
 from src.services.learning.personen import actor_von
 from src.services.learning.verwaltung import (
@@ -97,9 +99,10 @@ async def leute(db, org, org2, rollen) -> dict[str, PublicUser]:
     }
 
 
-async def _kurs(db, course_id: int, org_id: int, name: str, nummer: int, *, published: bool) -> Course:
+async def _kurs(db, course_id: int, org_id: int, name: str, nummer: int, *, published: bool,
+                public: bool = False) -> Course:
     now = str(datetime.now())
-    kurs = Course(id=course_id, name=name, public=False, published=published, open_to_contributors=False,
+    kurs = Course(id=course_id, name=name, public=public, published=published, open_to_contributors=False,
                   org_id=org_id, course_uuid=f"course_00000000-0000-4000-8000-{nummer:012d}",
                   creation_date=now, update_date=now)
     db.add(kurs)
@@ -355,6 +358,11 @@ def _titel(kurse: list[KursEintrag] | list[VerwaltbarerKurs]) -> list[str]:
     return [k.titel for k in kurse]
 
 
+def _request() -> Request:
+    """A request of its own, so no answer of the access check carries over."""
+    return Request({"type": "http", "method": "GET", "path": "/", "headers": [], "query_string": b""})
+
+
 async def _mitglied(db, user_id: int, org_id: int, role_id: int = 4) -> None:
     now = str(datetime.now())
     db.add(UserOrganization(user_id=user_id, org_id=org_id, role_id=role_id, creation_date=now, update_date=now))
@@ -401,6 +409,64 @@ async def test_unveroeffentlichter_kurs_mit_gruppe_wie_kursseite(db, org, leute,
     await link_einloesen(db, token, admin_a)
     assert await kurse_der_person(mock_request, db, mitglied) == []
     assert _titel(await kurse_der_person(mock_request, db, admin_a)) == ["Kurs Intern"]
+
+
+async def test_kursliste_entscheidet_wie_die_kursseite(db, org, leute) -> None:
+    """Every candidate (published, or in one of her groups) is listed exactly if ``get_course`` opens it."""
+    leiter_a = leute["leiter_a"]
+    personen = {
+        "root": leute["root"],
+        "admin": leute["admin_a"],
+        "kursleiter": leiter_a,
+        "autor": await _konto(db, 40, "autor-a", org_id=org.id, role_id=4),
+        "gruppenmitglied": leute["person_a"],
+        "ausserhalb": await _konto(db, 41, "person-aussen", org_id=org.id, role_id=4),
+    }
+    await _mitglied(db, leute["root"].id, org.id)
+    kurse = {
+        "privat ohne Gruppe": await _kurs(db, 111, org.id, "Privat ohne Gruppe", 11, published=True),
+        "privat mit Gruppe": await _kurs(db, 112, org.id, "Privat mit Gruppe", 12, published=True),
+        "oeffentlich mit Gruppe": await _kurs(db, 113, org.id, "Oeffentlich mit Gruppe", 13, published=True,
+                                              public=True),
+        "unveroeffentlicht mit Gruppe": await _kurs(db, 114, org.id, "Unveroeffentlicht mit Gruppe", 14,
+                                                    published=False),
+    }
+    now = str(datetime.now())
+    for kurs in kurse.values():
+        db.add(ResourceAuthor(resource_uuid=kurs.course_uuid, user_id=personen["autor"].id,
+                              authorship=ResourceAuthorshipEnum.CREATOR,
+                              authorship_status=ResourceAuthorshipStatusEnum.ACTIVE,
+                              creation_date=now, update_date=now))
+    await db.commit()
+    # An unpublished course is a candidate only through a group: there everyone but the outsider is a member.
+    in_gruppe = {"privat mit Gruppe": ["gruppenmitglied"], "oeffentlich mit Gruppe": ["gruppenmitglied"],
+                 "unveroeffentlicht mit Gruppe": [p for p in personen if p != "ausserhalb"]}
+    for kursname, mitglieder in in_gruppe.items():
+        _, token = await gruppe_anlegen(db, leiter_a, org.id, kurse[kursname].course_uuid, "Montag")
+        for name in mitglieder:
+            await link_einloesen(db, token, personen[name])
+
+    async def kursseite_offen(person: PublicUser, kurs: Course) -> bool:
+        try:
+            await get_course(_request(), kurs.course_uuid, person, db)
+        except HTTPException:
+            return False
+        return True
+
+    kandidaten = {(p, k) for p in personen for k, kurs in kurse.items()
+                  if kurs.published or p in in_gruppe[k]}
+    assert len(kandidaten) == len(personen) * 3 + 5  # all but (ausserhalb, unveroeffentlicht mit Gruppe)
+    offen = {(p, k) for p, k in kandidaten if await kursseite_offen(personen[p], kurse[k])}
+    namen = {kurs.course_uuid: k for k, kurs in kurse.items()}
+    gelistet = {(p, namen[eintrag.course_uuid]) for p, person in personen.items()
+                for eintrag in await kurse_der_person(_request(), db, person)}
+
+    assert gelistet == offen
+    # Both answers occur, so the comparison cannot hold by listing (or refusing) everything.
+    assert kandidaten - offen == {
+        ("kursleiter", "privat mit Gruppe"), ("ausserhalb", "privat mit Gruppe"),
+        ("kursleiter", "unveroeffentlicht mit Gruppe"), ("gruppenmitglied", "unveroeffentlicht mit Gruppe"),
+    }
 
 
 async def test_verwaltbare_kurse_wie_gruppe_anlegen(

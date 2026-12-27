@@ -460,6 +460,21 @@ async def test_dienstroute_kurse_404_nach_entfernen(db, org, leute, kurs_a, kurs
     assert danach.status_code == 404
 
 
+async def test_dienstroute_kurse_ausfall_ist_kein_leerer_zugang(
+    db, org, leute, kurs_a, lernmodus, monkeypatch
+) -> None:
+    """A failing check stays an error: neither 404 nor an empty list, which would read as "no access"."""
+    actor = await actor_von(db, leute["person_a"])
+
+    async def kaputt(*_args) -> None:
+        raise RuntimeError("Datenbank weg")
+
+    monkeypatch.setattr("src.services.orgs.mfa_policy.enforce_org_mfa_policy", kaputt)
+    async with _client(db, _Wer()) as client:  # the test client passes unhandled errors on; a server answers 500
+        with pytest.raises(RuntimeError, match="Datenbank weg"):
+            await client.get(f"/api/v1/learning/personen/{actor}/kurse", headers={SERVICE_HEADER: SERVICE_KEY})
+
+
 async def test_anbieter_nur_root_mit_bootstrap(db, org, org2, leute, lernmodus, mock_request) -> None:
     wer = _Wer()
     neu = {"name": "Anbieter C", "slug": "anbieter-c"}
