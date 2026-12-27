@@ -40,6 +40,7 @@ from src.db.usergroup_resources import UserGroupResource
 from src.db.usergroup_user import UserGroupUser
 from src.db.usergroups import UserGroup
 from src.db.users import PublicUser, User
+from src.security.org_auth import enforce_org_mfa
 from src.security.rbac import AccessAction, AccessContext, check_resource_access
 from src.services.learning.kurs_kennung import _course_id
 
@@ -207,9 +208,15 @@ async def rolle_von(db: AsyncSession, user: Person, org_id: int) -> Rolle | None
 
 
 async def _darf_verwalten(db: AsyncSession, akteur_id: int, org_id: int) -> Rolle:
+    """The role with which the signed-in person manages this provider, else ``Verweigert``.
+
+    The provider's two-factor and sign-in rules apply as on the course page: LearnHouse's own 403
+    (``HTTPException``) with its machine-readable code. They judge the session of the current request,
+    so ``akteur_id`` must be the person who sent it."""
     rolle = await _rolle_nach_id(db, akteur_id, org_id)
     if rolle not in _VERWALTEN:
         raise Verweigert()
+    await enforce_org_mfa(akteur_id, org_id, db)  # despite its name: both rules; Root is exempt
     return rolle
 
 
@@ -795,7 +802,7 @@ async def kurse_der_person(
 
 
 async def verwaltbare_kurse(db: AsyncSession, user: Person) -> list[VerwaltbarerKurs]:
-    """Courses the administration offers for a new group, by the role rule of ``gruppe_anlegen``.
+    """Courses the administration offers for a new group, by the rights check of ``gruppe_anlegen``.
 
     Same candidates as ``kurse_der_person`` but without the course page's check: a Kursleiter may add a
     group to a private course she cannot open. Only providers the person belongs to, also for Root."""
@@ -804,7 +811,7 @@ async def verwaltbare_kurse(db: AsyncSession, user: Person) -> list[Verwaltbarer
     for org_id in await _anbieter_ids(db, user_id):
         try:
             await _darf_verwalten(db, user_id, org_id)
-        except Verweigert:
+        except (Verweigert, HTTPException):  # no role, or this provider's sign-in rule: only its courses drop out
             continue
         org_ids.add(org_id)
     return [
