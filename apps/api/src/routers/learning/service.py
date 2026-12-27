@@ -451,7 +451,9 @@ async def import_source(
         source_url=payload.source_url,
     )
     db_session.add(source)
-    state.source_metadata = {"count": int(state.source_metadata.get("count", 0)) + 1}
+    # Werkstatt approvals and the factory draft live in the same field.
+    metadata = state.source_metadata or {}
+    state.source_metadata = {**metadata, "count": int(metadata.get("count", 0)) + 1}
     await _collection_state(db_session, org_id, advance=True)
     await db_session.commit()
     return SourceEnvelope(

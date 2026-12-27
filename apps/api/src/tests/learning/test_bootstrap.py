@@ -30,6 +30,7 @@ from src.db.user_organizations import UserOrganization
 from src.db.users import User
 from src.db.courses.chapters import Chapter
 from src.db.courses.courses import Course
+from src.db.courses.learning_state import LearningCourseState
 from src.security.rbac.constants import ADMIN_ROLE_ID
 from src.security.security import security_verify_password
 
@@ -280,6 +281,62 @@ async def test_revisioned_learning_service_api_is_authenticated_and_revision_saf
         assert first_page.status_code == second_page.status_code == 200
         assert first_page.json()["aggregate"] == second_page.json()["aggregate"]
         assert first_page.json()["courses"][0]["course_id"] != second_page.json()["courses"][0]["course_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (
+            {
+                "werkstatt_freigaben": {"p1": {"stand": 1}},
+                "factory_draft": {"x": 1},
+                "unbekannt": [1],
+                "count": 2,
+            },
+            {
+                "werkstatt_freigaben": {"p1": {"stand": 1}},
+                "factory_draft": {"x": 1},
+                "unbekannt": [1],
+                "count": 3,
+            },
+        ),
+        ({}, {"count": 1}),
+        (None, {"count": 1}),
+    ],
+)
+async def test_materialimport_behaelt_freigaben_und_entwurf(
+    db, monkeypatch, before, after
+):
+    """An imported source only raises the counter, other keys stay untouched."""
+    _enable_local_mode(monkeypatch)
+
+    async with _mounted_learning_client(db) as client:
+        created = await client.post(
+            "/api/v1/learning/courses",
+            headers={SERVICE_HEADER: SERVICE_KEY},
+            json={"title": "Import", "description": "", "about": ""},
+        )
+        assert created.status_code == 200
+        course = created.json()["course"]
+
+        state = (await db.execute(select(LearningCourseState))).scalars().one()
+        state.source_metadata = before
+        await db.commit()
+
+        imported = await client.post(
+            f"/api/v1/learning/courses/{course['course_id']}/sources",
+            headers={SERVICE_HEADER: SERVICE_KEY},
+            json={
+                "title": "Source",
+                "source_url": "https://example.invalid/source",
+                "expected_revision": course["revision"],
+            },
+        )
+        assert imported.status_code == 200
+
+    await db.refresh(state)
+    assert state.source_metadata == after
 
 
 @pytest.mark.asyncio
