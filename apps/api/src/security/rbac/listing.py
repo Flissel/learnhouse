@@ -127,7 +127,8 @@ async def _read_reach(db_session: AsyncSession, current_user: Reader, org_id: in
     if sees_everything:
         return _Reach(user_id, True, _ALL_KINDS, frozenset())
 
-    role = await get_user_org_role(user_id, org_id, db_session)
+    # A token has the rights it was given, not the role of whoever made it.
+    role = None if isinstance(current_user, APITokenUser) else await get_user_org_role(user_id, org_id, db_session)
     rights = role.rights if role and isinstance(role.rights, dict) else {}
     maintained = frozenset(
         model for kind, model in _MAINTAINED.items() if (rights.get(kind) or {}).get("action_update")

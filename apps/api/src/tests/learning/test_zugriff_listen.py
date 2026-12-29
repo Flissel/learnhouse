@@ -196,6 +196,12 @@ async def test_wer_die_bibliothek_pflegt_findet_alles_darin(db, org, regal) -> N
     assert _namen(m.media_uuid for m in dateien) == {OFFEN, GRUPPE, "darin"}
     assert await _status(get_folder(_request(), "folder_darin", person, db)) == 200
     assert await _status(get_media(_request(), "media_darin", person, db)) == 200
+    # What is linked to a group itself is theirs to find and change, but opens to the group only.
+    assert await _status(get_folder(_request(), "folder_gruppe", person, db)) == 403
+    assert await _status(get_media(_request(), "media_gruppe", person, db)) == 403
+    schluessel = APITokenUser(org_id=org.id + 1, created_by_user_id=24, rights={})
+    dateien = await get_media_list(_request(), str(org.id), schluessel, db)
+    assert not {GRUPPE, "darin"} & _namen(m.media_uuid for m in dateien)
     assert _namen(b.board_uuid for b in await get_boards_by_org(_request(), org.id, person, db)) == {OFFEN}
 
 
