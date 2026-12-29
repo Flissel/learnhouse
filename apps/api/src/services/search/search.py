@@ -202,7 +202,7 @@ async def search_across_org(
         select(Folder)
         .where(Folder.org_id == org.id)
         .where(_ilike_any([Folder.name, Folder.description], pattern))
-        .where(await listed_to(db_session, current_user, org.id, Folder.folder_uuid))
+        .where(await listed_to(request, db_session, current_user, org.id, Folder.folder_uuid))
     )
     if only_public:
         folders_q = folders_q.where(Folder.public == sa_true())
@@ -243,7 +243,7 @@ async def search_across_org(
         users, total_users = await _paginate_and_count(db_session, users_q, page, limit)
 
     # ── Communities ──────────────────────────────────────────────────────────
-    listed_communities = await listed_to(db_session, current_user, org.id, Community.community_uuid)
+    listed_communities = await listed_to(request, db_session, current_user, org.id, Community.community_uuid)
     communities_q = (
         select(Community)
         .where(Community.org_id == org.id)
@@ -298,7 +298,7 @@ async def search_across_org(
         .where(Podcast.org_id == org.id)
         .where(Podcast.published == sa_true())
         .where(_ilike_any([Podcast.name, Podcast.description, Podcast.tags], pattern))
-        .where(await listed_to(db_session, current_user, org.id, Podcast.podcast_uuid))
+        .where(await listed_to(request, db_session, current_user, org.id, Podcast.podcast_uuid))
     )
     if only_public:
         podcasts_q = podcasts_q.where(Podcast.public == sa_true())

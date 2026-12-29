@@ -887,6 +887,14 @@ async def update_course(
     return course
 
 
+async def _may_delete_every_course(db_session: AsyncSession, user_id: int, org_id: int) -> bool:
+    try:
+        await require_org_role_permission(user_id, org_id, db_session, "courses", "action_delete")
+    except HTTPException:
+        return False
+    return True
+
+
 async def delete_course(
     request: Request,
     course_uuid: str,
@@ -905,10 +913,15 @@ async def delete_course(
     # RBAC check
     decision = await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.DELETE)
     acting_user_id = resolve_acting_user_id(current_user)
-    if decision.via_authorship and not await leitet(db_session, acting_user_id, course.course_uuid):
+    if (
+        decision.via_authorship
+        and not await leitet(db_session, acting_user_id, course.course_uuid)
+        and not await _may_delete_every_course(db_session, acting_user_id, course.org_id)
+    ):
         # A contributor works on the course; taking it away is for its leads and whoever may delete every course.
-        await require_org_role_permission(
-            acting_user_id, course.org_id, db_session, "courses", "action_delete"
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only who leads the course may delete it",
         )
 
     # Clean up content files from storage
@@ -1699,8 +1712,11 @@ async def get_course_user_rights(
         rights["permissions"]["update"] = True
 
     # DELETE permissions (course deletion)
-    leads_course = rights["ownership"]["is_creator"] or rights["ownership"]["is_maintainer"]
-    if leads_course or is_admin or is_maintainer_role:
+    if (
+        is_admin
+        or await leitet(db_session, rights_acting_user_id, course_uuid)
+        or await _may_delete_every_course(db_session, rights_acting_user_id, course.org_id)
+    ):
         rights["permissions"]["delete"] = True
 
     # CONTENT CREATION permissions (activities, assignments, chapters, etc.)

@@ -258,7 +258,7 @@ async def get_media_list(
     restricted = not user_id or not await is_org_member(user_id, org_id_int, db_session)
     statement = select(Media).where(
         Media.org_id == org_id_int,
-        await listed_to(db_session, current_user, org_id_int, Media.media_uuid),
+        await listed_to(request, db_session, current_user, org_id_int, Media.media_uuid),
     )
     if restricted:
         statement = statement.where(Media.public == True)  # noqa: E712

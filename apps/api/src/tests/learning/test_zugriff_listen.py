@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 import pytest
+from sqlalchemy import event, update
 from unittest.mock import AsyncMock, patch
 
 from src.db.boards import Board, BoardMember, BoardMemberRole
@@ -16,9 +17,11 @@ from src.db.media.media import Media
 from src.db.playgrounds import Playground, PlaygroundAccessType
 from src.db.podcasts.podcasts import Podcast
 from src.db.resource_authors import ResourceAuthor, ResourceAuthorshipEnum, ResourceAuthorshipStatusEnum
+from src.db.roles import Role, RoleTypeEnum
+from src.db.user_organizations import UserOrganization
 from src.db.usergroup_resources import UserGroupResource
 from src.db.users import APITokenUser
-from src.services.boards.boards import get_boards_by_org
+from src.services.boards.boards import get_board, get_boards_by_org
 from src.services.folders.folders import get_folder, get_folders, get_org_root_items, search_library
 from src.services.media.media import get_media, get_media_list
 from src.services.search.search import search_across_org
@@ -144,11 +147,13 @@ async def test_boards(db, org, regal, wer) -> None:
     assert _namen(b.board_uuid for b in await get_boards_by_org(_request(), org.id, regal[wer], db)) == _erwartet(wer)
 
 
-async def test_board_zeigt_sich_den_eingeladenen(db, org, regal) -> None:
+async def test_eingeladene_finden_nur_boards_die_sich_ihnen_oeffnen(db, org, regal) -> None:
     db.add(BoardMember(board_id=2, user_id=21, role=BoardMemberRole.VIEWER, creation_date=""))
     await db.commit()
     boards = await get_boards_by_org(_request(), org.id, regal["autorin"], db)
-    assert _namen(b.board_uuid for b in boards) == {OFFEN, GRUPPE}
+    offen = {name for name in (OFFEN, GRUPPE)
+             if await _status(get_board(_request(), f"board_{name}", regal["autorin"], db)) == 200}
+    assert _namen(b.board_uuid for b in boards) == offen == {OFFEN}
 
 
 async def test_schluessel_des_anbieters_sieht_alles(db, org, regal) -> None:
@@ -176,3 +181,44 @@ async def test_oeffentliche_datei_im_privaten_ordner_bleibt_fremden_verborgen(db
         assert _namen(m.media_uuid for m in gelistet) == {"lose"}, wer
     gelistet = await get_media_list(_request(), str(org.id), regal["lehrkraft_fremd"], db)
     assert _namen(m.media_uuid for m in gelistet) == {"offen", "frei", "lose"}
+
+
+async def test_wer_die_bibliothek_pflegt_findet_alles_darin(db, org, regal) -> None:
+    """A role that may change every folder and file is not kept from them by the groups of a folder above."""
+    darf = {"action_create": False, "action_read": True, "action_update": True, "action_delete": False}
+    db.add(Role(id=70, name="Pflege", org_id=org.id, role_type=RoleTypeEnum.TYPE_ORGANIZATION, role_uuid="role_pflege",
+                rights={"folders": darf, "media": darf}, creation_date="", update_date=""))
+    await db.execute(update(UserOrganization).where(UserOrganization.user_id == 24).values(role_id=70))
+    await db.commit()
+    person = regal["lehrkraft_fremd"]
+    assert _namen(f.folder_uuid for f in await get_folders(_request(), str(org.id), person, db)) == {OFFEN, GRUPPE}
+    dateien = await get_media_list(_request(), str(org.id), person, db)
+    assert _namen(m.media_uuid for m in dateien) == {OFFEN, GRUPPE, "darin"}
+    assert await _status(get_folder(_request(), "folder_darin", person, db)) == 200
+    assert await _status(get_media(_request(), "media_darin", person, db)) == 200
+    assert _namen(b.board_uuid for b in await get_boards_by_org(_request(), org.id, person, db)) == {OFFEN}
+
+
+async def test_ordnerliste_fragt_die_gruppen_nur_einmal(db, org, regal) -> None:
+    """What the groups close is asked once per request, however many folders are listed."""
+    fragen: list[str] = []
+
+    def merken(_verbindung, _zeiger, befehl, *_rest) -> None:
+        fragen.append(befehl)
+
+    async def zaehlen() -> int:
+        fragen.clear()
+        await get_folders(_request(), str(org.id), regal["lehrkraft_fremd"], db)
+        return sum("usergroup" in befehl and "FROM folder" in befehl.replace('"', "") for befehl in fragen
+                   if "parent_folder_id" not in befehl)
+
+    motor = db.bind.sync_engine
+    event.listen(motor, "before_cursor_execute", merken)
+    try:
+        wenige = await zaehlen()
+        db.add_all([Folder(name=f"Regal {i}", public=False, org_id=org.id, folder_uuid=f"folder_leer{i}")
+                    for i in range(8)])
+        await db.commit()
+        assert await zaehlen() == wenige > 0
+    finally:
+        event.remove(motor, "before_cursor_execute", merken)

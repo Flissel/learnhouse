@@ -8,12 +8,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from src.db.boards import Board, BoardMember, BoardMemberRole
 from src.db.courses.courses import Course
 from src.db.podcasts.podcasts import Podcast
 from src.db.resource_authors import ResourceAuthor, ResourceAuthorshipEnum, ResourceAuthorshipStatusEnum
+from src.db.roles import Role, RoleTypeEnum
+from src.db.user_organizations import UserOrganization
 from src.db.usergroup_resources import UserGroupResource
 from src.db.usergroups import UserGroup
 from src.services.boards.boards import get_board_members
@@ -76,6 +78,23 @@ async def test_kurs_loeschen(db, bestand, wer, art, status) -> None:  # noqa: F8
     assert rechte["permissions"]["delete"] is (status == 200)
     assert rechte["permissions"]["update"] is (status == 200 or art == ResourceAuthorshipEnum.CONTRIBUTOR)
     assert await _loeschen(db, bestand[wer]) == status
+
+
+async def _eigene_rolle(db, org, user_id: int, **rechte: str) -> None:
+    """Give the person a role of the organization with just these rights, e.g. ``courses="update"``."""
+    alle = ("create", "read", "update", "delete")
+    db.add(Role(id=70, name="Eigene", org_id=org.id, role_type=RoleTypeEnum.TYPE_ORGANIZATION, role_uuid="role_eigene",
+                rights={art: {f"action_{tat}": tat in ("read", recht) for tat in alle} for art, recht in rechte.items()},
+                creation_date="", update_date=""))
+    await db.execute(update(UserOrganization).where(UserOrganization.user_id == user_id).values(role_id=70))
+    await db.commit()
+
+
+async def test_rechte_nennen_was_die_rolle_loeschen_darf(db, org, kurs, bestand) -> None:  # noqa: F811
+    await _eigene_rolle(db, org, 24, courses="delete")
+    rechte = await get_course_user_rights(_request(), KURS, bestand["lehrkraft_fremd"], db)
+    assert rechte["permissions"]["delete"] is True
+    assert await _loeschen(db, bestand["lehrkraft_fremd"]) == 200
 
 
 # account data ---------------------------------------------------------------
@@ -205,3 +224,17 @@ def test_kopie_im_speicherdienst_ohne_abgaben() -> None:
             {"Key": "alt/video/v.mp4"}, {"Key": "alt/assignments/a/tasks/t/subs/abgabe.pdf"}]}]
         _copy_storage_directory("alt", "neu")
         assert [a.kwargs["Key"] for a in client.return_value.copy_object.call_args_list] == ["neu/video/v.mp4"]
+
+
+@pytest.mark.parametrize("recht,alle", [("update", True), ("read", False)])
+async def test_wer_jeden_kurs_aendern_darf_waehlt_aus_allen_gruppen(db, org, kurs, bestand, recht, alle) -> None:  # noqa: F811
+    await _eigene_rolle(db, org, 24, courses=recht, usergroups="read")
+    gruppen = await read_usergroups_by_org_id(_request(), db, bestand["lehrkraft_fremd"], org.id)
+    assert bool(gruppen) is alle
+
+
+async def test_wer_an_einem_podcast_arbeitet_waehlt_aus_allen_gruppen(db, org, kurs, bestand) -> None:  # noqa: F811
+    db.add(Podcast(id=9, name="P", public=False, published=False, org_id=org.id, podcast_uuid="podcast_eigen"))
+    db.add(_eintrag("podcast_eigen", 24, ResourceAuthorshipEnum.CONTRIBUTOR))
+    await _eigene_rolle(db, org, 24, usergroups="read")
+    assert await read_usergroups_by_org_id(_request(), db, bestand["lehrkraft_fremd"], org.id)

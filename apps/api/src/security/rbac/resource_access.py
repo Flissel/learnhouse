@@ -19,7 +19,7 @@ Access Rules:
 
 import logging
 from collections.abc import Collection
-from typing import Union, Optional
+from typing import Any, Union, Optional
 from fastapi import HTTPException, Request, status
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -94,6 +94,7 @@ class ResourceAccessChecker:
         self._usergroup_cache: dict[tuple[str, bool], bool] = {}
         self._parent_uuid_cache: dict[str, Optional[str]] = {}
         self._open_to_all_cache: dict[str, bool] = {}
+        self.list_reach: dict[int, Any] = {}  # org_id -> what listing.py asks about the reader
 
     async def preload_courses(self, courses: Collection[Course]) -> None:
         """
@@ -940,7 +941,7 @@ class ResourceAccessChecker:
         if not usergroup_resources:
             allowed = await self._is_member_of_resource_org(
                 resource_uuid, user_id
-            ) and not await self._is_in_closed_folder(resource_uuid, user_id)
+            ) and not await self._is_in_closed_folder(resource_uuid)
             self._usergroup_cache[cache_key] = allowed
             return allowed
 
@@ -956,7 +957,7 @@ class ResourceAccessChecker:
         self._usergroup_cache[cache_key] = result
         return result
 
-    async def _is_in_closed_folder(self, resource_uuid: str, user_id: int) -> bool:
+    async def _is_in_closed_folder(self, resource_uuid: str) -> bool:
         """Do the groups of a folder keep this person from the folder or file inside it?
 
         Asked where the entry has no groups of its own. For a file any one of its folders is enough.
@@ -971,7 +972,9 @@ class ResourceAccessChecker:
         from src.db.folders.folder_content import FolderContent
         from src.security.rbac.listing import closed_folder_ids  # imports this module
 
-        closed = await closed_folder_ids(self.db_session, user_id, resource.org_id)
+        closed = await closed_folder_ids(
+            self.request, self.db_session, self.current_user, resource.org_id, type(resource)
+        )
         if config.resource_type == "folders":
             return resource.id in closed
         places = (await self.db_session.execute(

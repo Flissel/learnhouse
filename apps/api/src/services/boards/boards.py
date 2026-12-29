@@ -1,7 +1,7 @@
 from typing import List, Optional
 from uuid import uuid4
 from datetime import datetime
-from sqlmodel import select, func, col, or_
+from sqlmodel import select, func, col
 from sqlmodel.ext.asyncio.session import AsyncSession
 from fastapi import HTTPException, Request, UploadFile
 from src.db.boards import (
@@ -105,11 +105,10 @@ async def get_boards_by_org(
     # and cross-org enumeration of boards.
     await require_org_membership(resolve_acting_user_id(current_user), org_id, db_session)
 
-    invited = select(BoardMember.board_id).where(BoardMember.user_id == resolve_acting_user_id(current_user))
     statement = (
         select(Board)
         .where(Board.org_id == org_id)
-        .where(or_(await listed_to(db_session, current_user, org_id, Board.board_uuid), col(Board.id).in_(invited)))
+        .where(await listed_to(request, db_session, current_user, org_id, Board.board_uuid))
         .order_by(Board.creation_date.desc())
     )
     boards = (await db_session.execute(statement)).scalars().all()

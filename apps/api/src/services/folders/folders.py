@@ -26,11 +26,12 @@ from src.db.resource_authors import (
 )
 from src.security.auth import resolve_acting_user_id
 from src.security.org_auth import is_org_member, require_org_membership
-from src.security.rbac.listing import closed_folder_ids_for, listed_to
+from src.security.rbac.listing import closed_folder_ids, listed_to
 from src.security.rbac import (
     AccessAction,
     AccessContext,
     check_resource_access,
+    forget_access_answers,
     preload_course_access,
 )
 from src.services.learning.sichtbarkeit import fuer_alle_lesbare
@@ -220,7 +221,7 @@ async def _shown_resources(
         statement = select(model).where(uuid_column.in_(uuids))
         if resource_type != "courses":  # courses are asked one by one below
             statement = statement.where(
-                await listed_to(db_session, current_user, content_rows[0].org_id, uuid_column)
+                await listed_to(request, db_session, current_user, content_rows[0].org_id, uuid_column)
             )
         resources = (await db_session.execute(statement)).scalars().all()
         beyond_public: set[str] = set()
@@ -256,7 +257,7 @@ async def _total_items(
     if not include_private:
         subfolders = subfolders.where(Folder.public == True)  # noqa: E712
     subfolders = subfolders.where(
-        await listed_to(db_session, current_user, folders[0].org_id, Folder.folder_uuid)
+        await listed_to(request, db_session, current_user, folders[0].org_id, Folder.folder_uuid)
     )
     for parent_id in (await db_session.execute(subfolders)).scalars():
         totals[parent_id] += 1
@@ -345,7 +346,7 @@ async def _folder_to_read(
     sub_stmt = _apply_folder_sort(
         select(Folder).where(
             Folder.parent_folder_id == folder.id,
-            await listed_to(db_session, current_user, folder.org_id, Folder.folder_uuid),
+            await listed_to(request, db_session, current_user, folder.org_id, Folder.folder_uuid),
         ),
         sort_mode,
     )
@@ -375,7 +376,7 @@ async def _folder_to_read(
         items=items,
         breadcrumbs=await _build_breadcrumbs(
             db_session, folder, include_private,
-            await closed_folder_ids_for(db_session, current_user, folder.org_id),
+            await closed_folder_ids(request, db_session, current_user, folder.org_id),
         ),
         total_items=len(subfolders) + len(items),
     )
@@ -546,6 +547,7 @@ async def update_folder(
         data={"folder_uuid": folder.folder_uuid, "name": folder.name},
     )
 
+    forget_access_answers(request)  # the update may have opened or closed it
     return await _folder_to_read(request, current_user, db_session, folder, include_private=True)
 
 
@@ -652,7 +654,7 @@ async def get_folders(
     statement = select(Folder).where(
         Folder.org_id == int(org_id),
         Folder.parent_folder_id == parent_id,
-        await listed_to(db_session, current_user, int(org_id), Folder.folder_uuid),
+        await listed_to(request, db_session, current_user, int(org_id), Folder.folder_uuid),
     )
     if not include_private:
         statement = statement.where(Folder.public == True)  # noqa: E712
@@ -985,9 +987,9 @@ async def search_library(
     fstmt = select(Folder).where(
         Folder.org_id == int(org_id),
         func.lower(Folder.name).like(like),
-        await listed_to(db_session, current_user, int(org_id), Folder.folder_uuid),
+        await listed_to(request, db_session, current_user, int(org_id), Folder.folder_uuid),
     )
-    closed = await closed_folder_ids_for(db_session, current_user, int(org_id))
+    closed = await closed_folder_ids(request, db_session, current_user, int(org_id))
     if not include_private:
         fstmt = fstmt.where(Folder.public == True)  # noqa: E712
     folder_rows = (await db_session.execute(fstmt)).scalars().all()

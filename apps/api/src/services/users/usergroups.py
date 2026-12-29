@@ -22,10 +22,11 @@ from src.security.org_auth import (
     require_org_membership,
     require_org_role_permission,
 )
-from src.security.rbac import AccessAction, check_resource_access
+from src.security.rbac import AccessAction, check_resource_access, preload_course_access
 from src.security.rbac.config import get_resource_config
 from src.security.rbac.listing import is_author
 from src.db.courses.courses import Course
+from src.db.podcasts.podcasts import Podcast
 from src.db.usergroup_resources import UserGroupResource
 from src.db.usergroup_user import UserGroupUser
 from src.db.user_organizations import UserOrganization
@@ -223,7 +224,7 @@ async def _works_with_groups(
     db_session: AsyncSession, current_user: PublicUser | AnonymousUser | InternalUser | APITokenUser, org_id: int
 ) -> bool:
     """Whether this caller needs all groups of the organization to choose from: those who manage groups,
-    may create something groups are linked to, or work on one of its courses."""
+    may create or change what groups are linked to, or work on one of its courses or podcasts."""
     if isinstance(current_user, (InternalUser, APITokenUser)):
         return True  # their own rights were checked before
     if await is_org_admin(current_user.id, org_id, db_session):
@@ -231,13 +232,14 @@ async def _works_with_groups(
     role = await get_user_org_role(current_user.id, org_id, db_session)
     rights = role.rights if role and isinstance(role.rights, dict) else {}
     if (rights.get("usergroups") or {}).get("action_update") or any(
-        (rights.get(kind) or {}).get("action_create") for kind in _KINDS_WITH_GROUPS
+        (rights.get(kind) or {}).get(action) for kind in _KINDS_WITH_GROUPS for action in ("action_create", "action_update")
     ):
         return True
-    works_on_course = select(Course.id).where(
-        Course.org_id == org_id, is_author(Course.course_uuid, current_user.id)
-    )
-    return (await db_session.execute(works_on_course.limit(1))).first() is not None
+    for model, uuid in ((Course, Course.course_uuid), (Podcast, Podcast.podcast_uuid)):
+        works_on = select(model.id).where(model.org_id == org_id, is_author(uuid, current_user.id))
+        if (await db_session.execute(works_on.limit(1))).first() is not None:
+            return True
+    return False
 
 
 async def _shown_groups(
@@ -487,6 +489,8 @@ async def get_resources_by_usergroup(
         current_user.id, usergroup.org_id, db_session
     ):
         return uuids
+    courses = (await db_session.execute(select(Course).where(Course.course_uuid.in_(uuids)))).scalars().all()
+    await preload_course_access(request, db_session, current_user, courses)
     return [uuid for uuid in uuids if await _may_open(request, db_session, current_user, uuid)]
 
 
