@@ -137,6 +137,10 @@ export interface VerwaltungsKurs {
   darf_leitung: boolean
   /** Visitors who are no members of the provider. */
   weitere_besuche: number
+  /** What the course page gives this person; null: no page, or the course is not in the Werkstatt. */
+  werkstatt: 'aendern' | 'ansehen' | null
+  /** Not in the Werkstatt, but this person may take it over. */
+  uebernehmbar: boolean
 }
 
 export interface EinladungInfo {
@@ -209,7 +213,7 @@ export function meldungAus(fehler: unknown): string {
   return fehler instanceof LernFehler ? fehler.message : ALLGEMEINER_FEHLER
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
@@ -230,7 +234,7 @@ export function fehlerText(status: number, body: unknown): string {
   return ALLGEMEINER_FEHLER
 }
 
-async function anfrage(
+export async function anfrage(
   pfad: string,
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   accessToken: string | undefined,
@@ -252,7 +256,7 @@ async function anfrage(
   return data
 }
 
-function istString(value: unknown): value is string {
+export function istString(value: unknown): value is string {
   return typeof value === 'string'
 }
 
@@ -264,7 +268,7 @@ function istRolle(value: unknown): value is Rolle {
   return value === 'root' || value === 'admin' || value === 'kursleiter' || value === 'teilnehmend'
 }
 
-function istZahl(value: unknown): value is number {
+export function istZahl(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
@@ -272,11 +276,11 @@ function istKursGruppe(value: unknown): value is KursGruppe {
   return isRecord(value) && istZahl(value.id) && istString(value.name)
 }
 
-function istStringOderNull(value: unknown): value is string | null {
+export function istStringOderNull(value: unknown): value is string | null {
   return value === null || istString(value)
 }
 
-function istBoolean(value: unknown): value is boolean {
+export function istBoolean(value: unknown): value is boolean {
   return typeof value === 'boolean'
 }
 
@@ -329,6 +333,8 @@ function istVerwaltungsKurs(value: unknown): value is VerwaltungsKurs {
     && Array.isArray(value.leitung) && value.leitung.every(istLeitende) && istStringListe(value.kundengruppen)
     && istBoolean(value.aus_werkstatt) && istBoolean(value.darf_bearbeiten) && istBoolean(value.darf_einstellen)
     && istBoolean(value.darf_leitung) && istZahl(value.weitere_besuche)
+    && (value.werkstatt === null || value.werkstatt === 'aendern' || value.werkstatt === 'ansehen')
+    && istBoolean(value.uebernehmbar)
 }
 
 function istLeerOderZahl(value: unknown): boolean {
@@ -343,7 +349,7 @@ function istAktiverLink(value: unknown): value is AktiverLink {
     && istLeerOderZahl(value.mitglieder) && istLeerOderZahl(value.kapazitaet)
 }
 
-function erwarte<T>(data: unknown, pruefe: (value: unknown) => value is T): T {
+export function erwarte<T>(data: unknown, pruefe: (value: unknown) => value is T): T {
   if (!pruefe(data)) throw new LernFehler(0, ALLGEMEINER_FEHLER)
   return data
 }

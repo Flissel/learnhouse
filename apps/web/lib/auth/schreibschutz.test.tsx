@@ -46,6 +46,9 @@ interface Weg {
 }
 
 const eingabe = (seite: Seite) => seite.seite.querySelector<HTMLInputElement>('input')
+// The markdown editor only takes addresses on its known hosts.
+const MD_ADRESSE = 'https://raw.githubusercontent.com/beispiel/kurs/main/neu.md'
+
 const WEGE: Record<string, Weg> = {
   Kursbewertung: {
     inhalt: <CourseRating courseUuid="course_k1" />,
@@ -73,10 +76,10 @@ const WEGE: Record<string, Weg> = {
   },
   'Lektionseditor, Markdown': {
     inhalt: <EditorLoader activityuuid="l1" courseid="k1" />,
-    bootstrap: lektion('SUBTYPE_DYNAMIC_MARKDOWN', { markdown_url: 'https://example.invalid/alt.md' }),
-    eingeben: (seite) => seite.eingeben(eingabe(seite), 'Mein Text'),
+    bootstrap: lektion('SUBTYPE_DYNAMIC_MARKDOWN', { markdown_url: 'https://raw.githubusercontent.com/beispiel/kurs/main/alt.md' }),
+    eingeben: (seite) => seite.eingeben(eingabe(seite), MD_ADRESSE),
     senden: (seite) => seite.druecken('Save'),
-    steht: (seite) => eingabe(seite)?.value,
+    steht: (seite) => (eingabe(seite)?.value === MD_ADRESSE ? 'Mein Text' : undefined),
   },
   Lektionseditor: {
     inhalt: <EditorLoader activityuuid="l1" courseid="k1" />,

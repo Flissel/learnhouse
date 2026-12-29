@@ -45,6 +45,14 @@ export const queryKeys = {
     verwaltung: (orgId: number, teil: 'personen' | 'kurse' | 'links') => ['verwaltung', orgId, teil] as const,
     verwaltungFor: (orgId: number, teil: 'personen' | 'kurse' | 'links', person: Person | undefined) =>
       ['verwaltung', orgId, teil, person] as const,
+    // One course page: the course with its outline, and each version of a task that was opened. `kursseite` refreshes all of it.
+    kursseite: (courseUuid: string) => ['kursseite', courseUuid] as const,
+    kursseiteFor: (courseUuid: string, person: Person | undefined) => ['kursseite', courseUuid, 'stand', person] as const,
+    // All versions of one task, for whoever has opened them.
+    werkstattAufgabe: (courseUuid: string, taskId: string) => ['kursseite', courseUuid, 'aufgabe', taskId] as const,
+    werkstattAufgabeFor: (courseUuid: string, taskId: string | null, fassung: number | null, person: Person | undefined) =>
+      ['kursseite', courseUuid, 'aufgabe', taskId, fassung, person] as const,
+    uebernahmeFor: (courseUuid: string, person: Person | undefined) => ['kursseite', courseUuid, 'uebernahme', person] as const,
   },
   folders: {
     list: (orgId: number) => ['folders', orgId] as const,

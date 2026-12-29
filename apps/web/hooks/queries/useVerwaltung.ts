@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useLHSession, usePersonDerAnsicht } from '@components/Contexts/LHSessionContext'
 import { queryKeys } from '@lib/query/keys'
@@ -98,8 +98,28 @@ export function useAenderungen(orgId: number) {
   return { aendern, kursEintragen, laeuft: (schluessel: string) => laufend.includes(schluessel), fehler }
 }
 
-/** After a change that took the used button away: the keyboard goes on at `ziel`, unless it is already elsewhere. */
-export function fokusRetten(ziel: HTMLElement | null | undefined): void {
+/**
+ * After a change that took the used button away: the keyboard goes on at `ziel`, unless it is already elsewhere.
+ * `benutzt`: a control that is still there but about to go.
+ */
+export function fokusRetten(ziel: HTMLElement | null | undefined, benutzt?: HTMLElement): void {
   const jetzt = document.activeElement
-  if (!jetzt || jetzt === document.body || jetzt.matches(':disabled')) ziel?.focus()
+  if (!jetzt || jetzt === document.body || jetzt === benutzt || jetzt.matches(':disabled')) ziel?.focus()
+}
+
+/**
+ * The same once the change is on the page: a target that was locked during the change takes no focus before.
+ * `ziel` is looked up then, again and again until it is there.
+ */
+export function useFokusRetter(): (_ziel: () => HTMLElement | null, _benutzt?: HTMLElement) => void {
+  const [auftrag, setAuftrag] = useState<{ ziel: () => HTMLElement | null; benutzt?: HTMLElement } | null>(null)
+  const erledigt = useRef(auftrag)
+  useEffect(() => {
+    if (!auftrag || erledigt.current === auftrag) return
+    const ziel = auftrag.ziel()
+    if (!ziel) return
+    erledigt.current = auftrag
+    fokusRetten(ziel, auftrag.benutzt)
+  })
+  return useCallback((ziel, benutzt) => setAuftrag({ ziel, benutzt }), [])
 }

@@ -3,7 +3,7 @@
 import Link from 'next/link'
 import { useId, useRef, useState } from 'react'
 import { getUriWithOrg } from '@services/config/config'
-import { fokusRetten, useAenderungen, useVerwaltungsliste } from '@/hooks/queries/useVerwaltung'
+import { useAenderungen, useFokusRetter, useVerwaltungsliste } from '@/hooks/queries/useVerwaltung'
 import {
   SICHT_OFFEN, SICHT_TEXT, sichtbarkeitSetzen, type Person, type Sichtbarkeit, type VerwaltungsKurs,
 } from '@/services/learning/verwaltung'
@@ -12,8 +12,8 @@ import { hauptKnopf, nebenKnopf } from '../KursZustaende'
 import { beschriftung, feld, Hinweis, karte, ListenStand, Rueckfrage } from './bausteine'
 
 /**
- * The courses of a provider: who sees each, who leads it, and the way into its editor. `orgslug` is that
- * of the provider shown, which need not be the one whose pages are open.
+ * The courses of a provider: who sees each, who leads it, and the way to its tasks or into its editor.
+ * `orgslug` is that of the provider shown, which need not be the one whose pages are open.
  */
 export default function KurseBereich({ orgId, orgslug, demo }: { orgId: number; orgslug: string; demo: boolean }) {
   const kurse = useVerwaltungsliste('kurse', orgId)
@@ -69,7 +69,6 @@ function KursZeile({ kurs, besuche, demo, orgId, orgslug }: {
 }) {
   const id = useId()
   const offen = ohneAnmeldung(kurs)
-  const editor = getUriWithOrg(orgslug, `/dash/courses/course/${kurs.course_uuid.replace(/^course_/, '')}/content`)
 
   return (
     <li className="grid gap-3 py-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,24rem)] lg:gap-6">
@@ -93,27 +92,54 @@ function KursZeile({ kurs, besuche, demo, orgId, orgslug }: {
             {offen ? <p>{offen}</p> : null}
           </div>
         )}
-        {kurs.darf_bearbeiten ? (
-          <div className="flex flex-col gap-2">
-            <div>
-              <Link
-                aria-describedby={kurs.aus_werkstatt ? `${id}-titel ${id}-werkstatt` : `${id}-titel`}
-                className={nebenKnopf}
-                href={editor}
-                prefetch={false}
-              >
-                Bearbeiten
-              </Link>
-            </div>
-            {kurs.aus_werkstatt ? (
-              <p className="text-sm text-gray-600" id={`${id}-werkstatt`}>
-                Änderungen im Editor werden bei der nächsten Freigabe aus der Werkstatt überschrieben.
-              </p>
-            ) : null}
-          </div>
-        ) : null}
+        <Wege id={id} kurs={kurs} orgslug={orgslug} />
       </div>
     </li>
+  )
+}
+
+/** To the course page for a course in the Werkstatt, else into the text editor and, where possible, to taking it over. */
+function Wege({ kurs, id, orgslug }: { kurs: VerwaltungsKurs; id: string; orgslug: string }) {
+  const kennung = kurs.course_uuid.replace(/^course_/, '')
+  const kursseite = getUriWithOrg(orgslug, `/verwaltung/kurse/${kennung}`)
+  const titel = `${id}-titel`
+
+  if (kurs.werkstatt) {
+    return (
+      <div>
+        <Link aria-describedby={titel} className={nebenKnopf} href={kursseite} prefetch={false}>
+          {kurs.werkstatt === 'aendern' ? 'Bearbeiten' : 'Aufgaben ansehen'}
+        </Link>
+      </div>
+    )
+  }
+  if (!kurs.darf_bearbeiten && !kurs.uebernehmbar) return null
+  const ueberschrieben = kurs.aus_werkstatt && !kurs.uebernehmbar
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap gap-2">
+        {kurs.darf_bearbeiten ? (
+          <Link
+            aria-describedby={ueberschrieben ? `${titel} ${id}-werkstatt` : titel}
+            className={nebenKnopf}
+            href={getUriWithOrg(orgslug, `/dash/courses/course/${kennung}/content`)}
+            prefetch={false}
+          >
+            Bearbeiten
+          </Link>
+        ) : null}
+        {kurs.uebernehmbar ? (
+          <Link aria-describedby={titel} className={nebenKnopf} href={kursseite} prefetch={false}>
+            In die Werkstatt übernehmen
+          </Link>
+        ) : null}
+      </div>
+      {ueberschrieben ? (
+        <p className="text-sm text-gray-600" id={`${id}-werkstatt`}>
+          Änderungen im Editor werden bei der nächsten Freigabe aus der Werkstatt überschrieben.
+        </p>
+      ) : null}
+    </div>
   )
 }
 
@@ -147,6 +173,7 @@ function SichtWahl({ kurs, demo, orgId, id }: { kurs: VerwaltungsKurs; demo: boo
   const [frage, setFrage] = useState(ANMELDUNG_VERLANGEN)
   const [fragt, setFragt] = useState(false)
   const { aendern, kursEintragen, laeuft, fehler } = useAenderungen(orgId)
+  const fokusRetten = useFokusRetter()
   const gewaehlt = wahl ?? kurs.sichtbarkeit
   const geaendert = gewaehlt !== kurs.sichtbarkeit
   // Then „bestimmte“ is not true yet, even if it has been chosen before.
@@ -172,7 +199,7 @@ function SichtWahl({ kurs, demo, orgId, id }: { kurs: VerwaltungsKurs; demo: boo
     })
     if (!gesetzt) return
     setWahl(null)
-    fokusRetten(liste.current)
+    fokusRetten(() => liste.current)
   }
 
   function speichernOderFragen() {

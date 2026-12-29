@@ -56,7 +56,8 @@ export function buehneAbbauen(): void {
 export async function buehne(
   inhalt: ReactNode, antworten: (_url: string, _von: string, _init?: RequestInit) => Response | Promise<Response>,
 ) {
-  const fenster = new Window({ url: 'http://127.0.0.1/' })
+  // A frame gets its window, but nothing is fetched for it.
+  const fenster = new Window({ url: 'http://127.0.0.1/', settings: { navigation: { disableChildFrameNavigation: true } } })
   setzen('window', fenster)
   setzen('document', fenster.document)
   setzen('IS_REACT_ACT_ENVIRONMENT', true)

@@ -5,8 +5,9 @@ change something then really allow. Every change checks for itself, whatever a l
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Literal
 
 from fastapi import Request
 from sqlalchemy import ColumnElement, select
@@ -32,6 +33,8 @@ from src.services.learning.kursleitung import (
     leitung_nehmen,
     leitungen_im_anbieter,
 )
+from src.services.learning.kursseite import person_fuer_learning, rolle_aendert
+from src.services.learning.personen import KennungVergeben
 from src.services.learning.sichtbarkeit import (
     NICHT_IN_DER_DEMO,
     SICHT_ALLE,
@@ -51,6 +54,7 @@ from src.services.learning.verwaltung import (
     nur_zeigbare,
     verwaltungsbereich,
 )
+from src.services.learning.werkstatt_client import bestand
 
 
 OHNE_ANMELDUNG = "ohne_anmeldung"  # in the log of changes: what the course was until „bestimmte“ was chosen
@@ -106,6 +110,9 @@ class KursZeile:
     darf_einstellen: bool
     darf_leitung: bool
     weitere_besuche: int
+    # What the course page gives this person, as ``kurszugang`` has it.
+    werkstatt: Literal["aendern", "ansehen"] | None = None  # null: no page, or the course is not in the Werkstatt
+    uebernehmbar: bool = False  # not in the Werkstatt, but she may take it over
 
 
 async def _bearbeitbare(
@@ -188,6 +195,36 @@ async def _kundengruppen(db: AsyncSession, *bedingungen: ColumnElement[bool]) ->
     return namen
 
 
+async def _mit_werkstatt(
+    db: AsyncSession, akteur: Person, org_id: int, bereich: Bereich, zeilen: list[KursZeile]
+) -> list[KursZeile]:
+    """The rows with ``werkstatt`` and ``uebernehmbar``.
+
+    Learning is asked once, about the courses whose page the person may open: whoever may set the visibility
+    may also look at the page. Without an answer a released course counts as in the Werkstatt. Takes finished
+    rows, because fixing her learner id may roll back and so expire what was loaded."""
+    mit_seite = {z.course_id for z in zeilen if z.course_id is not None and bereich.darf_einstellen(z.course_uuid)}
+    if not mit_seite:
+        return zeilen
+    aendert = await rolle_aendert(db, bereich.rolle, org_id)
+    try:
+        stand = await bestand(mit_seite, actor=await person_fuer_learning(db, akteur))
+    except KennungVergeben:
+        stand = None
+
+    def ergaenzt(zeile: KursZeile) -> KursZeile:
+        if zeile.course_id not in mit_seite:
+            return zeile
+        in_werkstatt = zeile.aus_werkstatt if stand is None else zeile.course_id in stand.werkstatt
+        return replace(
+            zeile,
+            werkstatt=("aendern" if aendert else "ansehen") if in_werkstatt else None,
+            uebernehmbar=aendert and stand is not None and zeile.course_id in stand.uebernehmbar,
+        )
+
+    return [ergaenzt(zeile) for zeile in zeilen]
+
+
 async def kurse_der_verwaltung(
     request: Request, db: AsyncSession, akteur: Person, org_id: int
 ) -> list[KursZeile]:
@@ -214,7 +251,7 @@ async def kurse_der_verwaltung(
     # Root gets these visitors by name, in ``personen_des_anbieters``.
     weitere = {} if bereich.rolle is Rolle.ROOT else await fremde_besuche(db, org_id)
 
-    return [
+    zeilen = [
         KursZeile(
             course_uuid=k.kurs.course_uuid,
             course_id=kennung_oder_nichts(k.kurs.course_uuid),
@@ -236,6 +273,7 @@ async def kurse_der_verwaltung(
         )
         for k in kurse
     ]
+    return await _mit_werkstatt(db, akteur, org_id, bereich, zeilen)
 
 
 async def _kurs(db: AsyncSession, course_uuid: str) -> Course:

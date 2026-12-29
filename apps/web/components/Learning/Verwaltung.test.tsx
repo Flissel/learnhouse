@@ -219,6 +219,20 @@ describe('Verwaltung', () => {
     await expect(verwaltungskurseLaden(1, 'zugang')).rejects.toThrow()
   })
 
+  test('die Kursliste nimmt für die Werkstatt nur bekannte Werte an, und „uebernehmbar“ gehört dazu', async () => {
+    for (const werkstatt of ['aendern', 'ansehen', null] as const) {
+      const zeile = kursZeile(1, { werkstatt, uebernehmbar: werkstatt === null })
+      antwortet(200, [zeile])
+      expect(await verwaltungskurseLaden(1, 'zugang')).toEqual([zeile])
+    }
+
+    const { uebernehmbar: _ohne, ...ohneUebernehmbar } = kursZeile(1)
+    for (const kaputt of [{ ...kursZeile(1), werkstatt: 'loeschen' }, { ...kursZeile(1), werkstatt: undefined }, ohneUebernehmbar]) {
+      antwortet(200, [kaputt])
+      await expect(verwaltungskurseLaden(1, 'zugang')).rejects.toThrow()
+    }
+  })
+
   test('die Kursübersicht liest den Anbieter je Kurs und weist Antworten ohne ihn ab', async () => {
     antwortet(200, { kurse: [{ ...kurse[0] }], rollen, darf_verwalten: true })
     expect((await kursuebersichtLaden('zugang')).kurse[0].org_id).toBe(1)

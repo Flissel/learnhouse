@@ -5,7 +5,7 @@ Mounted next to ``verwaltung`` and with its rules: local learning mode only, ``V
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import JSONResponse
@@ -46,6 +46,8 @@ class KursZeileRead(BaseModel):
     darf_einstellen: bool
     darf_leitung: bool
     weitere_besuche: int  # visitors who are not members of the provider; Root finds them among the people
+    werkstatt: Literal["aendern", "ansehen"] | None  # null: „Bearbeiten“ is the text editor
+    uebernehmbar: bool
 
 
 class SichtbarkeitWrite(_Strict):

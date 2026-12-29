@@ -6,12 +6,14 @@ call goes through the routes."""
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatch
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlalchemy import delete, event, select, text
 from sqlmodel import Session
@@ -20,6 +22,7 @@ from src.core.learning_mode import LOCAL_LEARNING_OWNER_EMAIL, LOCAL_LEARNING_OW
 from src.db.courses.courses import Course
 from src.db.courses.learning_state import LearningCourseState
 from src.db.learning.kurse import LearningKursProtokoll
+from src.db.learning.teil_b import LearningPerson
 from src.db.organizations import Organization
 from src.db.trail_runs import TrailRun
 from src.db.trails import Trail
@@ -35,6 +38,7 @@ from src.services.demo.flags import DEMO_SIGNUP_METHOD
 from src.services.learning.besuch import besuch_beginnen
 from src.services.learning.kunden import DESCRIPTION_PREFIX
 from src.services.learning.kursleitung import leitet
+from src.services.learning.kursseite import KursFehlt, kurszugang
 from src.services.learning.kursverwaltung import Konflikt, sichtbarkeit_aendern
 from src.services.learning.sichtbarkeit import NICHT_IN_DER_DEMO, SICHT_ALLE, SICHT_BESTIMMTE, sicht_setzen, sicht_von
 from src.services.learning.verwaltung import (
@@ -64,6 +68,7 @@ from src.tests.learning.test_kursleitung import (  # noqa: F401  (fixtures)
     _ohne_nebenwirkungen,
     leute,
 )
+from src.tests.learning.test_kursseite import _ersetzen, _kennungen, _Learning, learning  # noqa: F401  (fixture)
 from src.tests.learning.test_sichtbarkeit import (  # noqa: F401  (fixtures)
     KURS,
     ZWEI_FAKTOR,
@@ -115,6 +120,14 @@ async def _besucht(db, person, kurs: Course, begonnen: datetime = BEGINN) -> Non
 async def _protokoll(db) -> list[tuple]:
     zeilen = (await db.execute(select(LearningKursProtokoll).order_by(LearningKursProtokoll.id))).scalars().all()
     return [(z.course_id, z.art, z.alt, z.neu, z.akteur_id) for z in zeilen]
+
+
+@pytest.fixture(autouse=True)
+def _werkstatt_schweigt(monkeypatch) -> None:
+    """The course list asks Learning; here nobody answers, unless a test takes ``learning``."""
+    schweigt = _Learning()
+    schweigt.antwort = httpx.ConnectError("x")
+    _ersetzen(monkeypatch, schweigt)
 
 
 @pytest.fixture
@@ -343,15 +356,16 @@ async def test_kursliste_der_verwaltung(db, leute, kurs, lernmodus) -> None:  # 
         {"course_uuid": entwurf.course_uuid, "course_id": entwurf.course_uuid.removeprefix("course_"),
          "titel": "Anfang", "veroeffentlicht": False, "ohne_anmeldung": False, "spaeter_ohne_anmeldung": True,
          "sichtbarkeit": None, "leitung": [], "kundengruppen": [],
-         "aus_werkstatt": True, "weitere_besuche": 0, **darf},
+         "aus_werkstatt": True, "weitere_besuche": 0, "werkstatt": "aendern", "uebernehmbar": False, **darf},
         {"course_uuid": KURS, "course_id": KURS.removeprefix("course_"), "titel": "Kurs A", "veroeffentlicht": True,
          "ohne_anmeldung": False, "spaeter_ohne_anmeldung": False,
          "sichtbarkeit": "bestimmte",
          "leitung": [{"user_id": 22, "anzeigename": "admin-a Test"}, {"user_id": 25, "anzeigename": "leitung-a Test"}],
-         "kundengruppen": ["Beispielkunde", "Musterkunde"], "aus_werkstatt": False, "weitere_besuche": 0, **darf},
+         "kundengruppen": ["Beispielkunde", "Musterkunde"], "aus_werkstatt": False, "weitere_besuche": 0,
+         "werkstatt": None, "uebernehmbar": False, **darf},
         {"course_uuid": "course_alt", "course_id": None, "titel": "Zuletzt", "veroeffentlicht": True,
          "ohne_anmeldung": True, "spaeter_ohne_anmeldung": False, "sichtbarkeit": None, "leitung": [], "kundengruppen": [], "aus_werkstatt": False, "weitere_besuche": 0,
-         **darf},
+         "werkstatt": None, "uebernehmbar": False, **darf},
     ]
 
 
@@ -520,6 +534,7 @@ async def test_abfragen_haengen_nicht_an_der_zahl_der_kurse(
 
     async with _client(db, wer) as client:
         await anlegen(0, 2)
+        await messen(client)  # the first list gives a person her learner id
         wenige = await messen(client)
         await anlegen(2, 20)
         viele = await messen(client)
@@ -527,6 +542,140 @@ async def test_abfragen_haengen_nicht_an_der_zahl_der_kurse(
         (name, "kurse"): 21 for name in ("root", "admin", "kursleiter", "leitung")}
     assert viele["leitung", "personen"][0] == viele["leitung", "links"][0] == 20
     assert {n: a for n, (_, a) in viele.items()} == {n: a for n, (_, a) in wenige.items()}
+
+
+# --- The way to the course page ----------------------------------------------------------------
+
+
+def _bestand(werkstatt: list[Course] = (), uebernehmbar: list[Course] = ()) -> httpx.Response:
+    return httpx.Response(200, json={
+        "werkstatt": [k.course_uuid.removeprefix("course_") for k in werkstatt],
+        "uebernehmbar": [k.course_uuid.removeprefix("course_") for k in uebernehmbar]})
+
+
+async def _knoepfe(client) -> dict[str, tuple[str | None, bool]]:
+    """``werkstatt`` and ``uebernehmbar`` by title; empty for whoever gets no list."""
+    antwort = await client.get(KURSE, params=A)
+    if antwort.status_code == 403:
+        return {}
+    return {z["titel"]: (z["werkstatt"], z["uebernehmbar"]) for z in antwort.json()}
+
+
+async def _freigegeben(db, kurs: Course) -> None:  # noqa: F811
+    db.add(LearningCourseState(course_id=kurs.id, source_metadata={"werkstatt_freigaben": {"f1": {"hash": "h"}}}))
+    await db.commit()
+
+
+async def _alter_kurs(db) -> Course:
+    alt = Course(id=111, name="Alt", public=False, published=True, open_to_contributors=False, org_id=1,
+                 course_uuid="course_alt", creation_date="", update_date="")
+    db.add(alt)
+    await db.commit()
+    return alt
+
+
+@pytest.mark.parametrize("demo", [False, True])
+async def test_liste_und_kursseite_sagen_dasselbe(db, leute, kurs, learning, demo) -> None:  # noqa: F811
+    """What a row offers is what ``kurszugang`` then gives her, for everybody and every course."""
+    (await db.get(Organization, 1)).is_demo = demo
+    entwurf, alt = await _kurs(db, 110, "Entwurf", published=False), await _alter_kurs(db)
+    for name in ("maintainer", "kursleiter"):
+        await _beteiligt(db, leute[name].id, MAINTAINER, uuid=entwurf.course_uuid)
+    await _beteiligt(db, leute["fremd"].id, MAINTAINER)  # a lead's entry left over without a membership
+    await _beteiligt(db, leute["leitung"].id, MAINTAINER, uuid=alt.course_uuid)
+    alle = [kurs, entwurf, alt]
+
+    async def zugang(person, k: Course) -> str | None:
+        try:
+            return "aendern" if (await kurszugang(db, person, k.course_uuid)).darf_aendern else "ansehen"
+        except KursFehlt:
+            return None
+
+    gesehen = {}
+    wer = _Wer()
+    async with _client(db, wer) as client:
+        for name, person in leute.items():
+            wer.user = person
+            learning.antwort = _bestand(werkstatt=alle)
+            in_werkstatt = await _knoepfe(client)
+            learning.antwort = _bestand(uebernehmbar=alle)
+            ausserhalb = await _knoepfe(client)
+            for k in alle:
+                darf = await zugang(person, k)
+                assert in_werkstatt.get(k.name, (None, False)) == (darf, False), (name, k.name)
+                assert ausserhalb.get(k.name, (None, False)) == (None, darf == "aendern"), (name, k.name)
+                if darf:
+                    gesehen[name, k.name] = darf
+    admin = "ansehen" if demo else "aendern"
+    assert gesehen == {
+        **{("root", k): "aendern" for k in ("Kurs A", "Entwurf")}, **{("admin", k): admin for k in ("Kurs A", "Entwurf")},
+        ("maintainer", "Entwurf"): "ansehen", ("kursleiter", "Entwurf"): "ansehen", ("leitung", "Kurs A"): "ansehen",
+    }
+
+
+async def test_werkstatt_weiss_learning_nicht_die_freigabe(db, leute, kurs, learning) -> None:  # noqa: F811
+    """A course counts before its first release, and no longer once it has left the Werkstatt."""
+    entwurf, dritter = await _kurs(db, 110, "Entwurf", published=False), await _kurs(db, 112, "Dritter")
+    await _freigegeben(db, kurs)
+    learning.antwort = _bestand(werkstatt=[entwurf], uebernehmbar=[dritter])
+    wer = _Wer()
+    wer.user = leute["admin"]
+    async with _client(db, wer) as client:
+        assert await _knoepfe(client) == {
+            "Kurs A": (None, False), "Entwurf": ("aendern", False), "Dritter": (None, True)}
+
+
+async def test_eine_frage_an_learning_je_liste(db, leute, kurs, learning) -> None:  # noqa: F811
+    """About the courses whose page she may open; without any there is no question and no learner id."""
+    dritter = await _kurs(db, 112, "Dritter")
+    await _alter_kurs(db)
+    learning.antwort = _bestand()
+    wer = _Wer()
+    gefragt = {}
+    async with _client(db, wer) as client:
+        for name in ("root", "admin", "leitung", "kursleiter"):
+            wer.user = leute[name]
+            learning.anfragen.clear()
+            await _knoepfe(client)
+            gefragt[name] = [
+                (a.url.path, a.headers["X-Learning-Actor"], set(json.loads(a.content)["course_ids"]))
+                for a in learning.anfragen]
+        wer.user = leute["admin_b"]
+        await db.execute(delete(Course).where(Course.org_id == 2))
+        await db.commit()
+        learning.anfragen.clear()
+        assert (await client.get(KURSE, params={"org_id": 2})).json() == [] and learning.anfragen == []
+    pfad, eins, drei = "/api/v1/kursseite/bestand", KURS.removeprefix("course_"), dritter.course_uuid.removeprefix("course_")
+    assert gefragt == {
+        "root": [(pfad, "lh-0-user_root-konto", {eins, drei})], "admin": [(pfad, "lh-1-user_admin-a", {eins, drei})],
+        "leitung": [(pfad, "lh-1-user_leitung-a", {eins})], "kursleiter": [],
+    }
+    assert set(await _kennungen(db)) == {leute["admin"].id, leute["leitung"].id}
+
+
+@pytest.mark.parametrize("grund", ["kein anschluss", "fehler", "kennung vergeben"])
+async def test_ohne_antwort_gilt_die_freigabe(db, leute, kurs, learning, grund) -> None:  # noqa: F811
+    """The list appears all the same; nothing can be taken over then."""
+    await _kurs(db, 110, "Entwurf", published=False)
+    alt = await _alter_kurs(db)
+    for k in (kurs, alt):
+        await _freigegeben(db, k)
+    learning.antwort = httpx.ConnectError("x") if grund == "kein anschluss" else httpx.Response(500)
+    if grund == "kennung vergeben":
+        for user_id, name in ((leute["mitglied"].id, "admin-a"), (leute["mitwirkend"].id, "leitung-a")):
+            db.add(LearningPerson(user_id=user_id, actor_id=f"lh-1-user_{name}"))
+        await db.commit()
+    wer = _Wer()
+    async with _client(db, wer) as client:
+        wer.user = leute["admin"]
+        # „Alt“ has no page: without a Learning id nobody can open one.
+        assert await _knoepfe(client) == {
+            "Kurs A": ("aendern", False), "Entwurf": (None, False), "Alt": (None, False)}
+        wer.user = leute["leitung"]
+        assert await _knoepfe(client) == {"Kurs A": ("ansehen", False)}
+        wer.user = leute["kursleiter"]
+        assert (await _knoepfe(client))["Kurs A"] == (None, False)
+    assert len(learning.anfragen) == (0 if grund == "kennung vergeben" else 2)
 
 
 # --- Changing the visibility -------------------------------------------------------------------

@@ -57,6 +57,35 @@ describe('Kurse', () => {
     expect(zeile('Kurs 1')?.textContent).not.toContain(hinweis)
   })
 
+  test('„Bearbeiten“ führt für Kurse der Werkstatt auf die Kursseite, sonst in den Text-Editor', async () => {
+    const seite = (nummer: number) => `/verwaltung/kurse/k${nummer}`
+    const editor = (nummer: number) => `/dash/courses/course/k${nummer}/content`
+    const faelle: Array<[Parameters<typeof kursZeile>[1], (_nummer: number) => string[][], boolean]> = [
+      [{ werkstatt: 'aendern', aus_werkstatt: true }, (n) => [['Bearbeiten', seite(n)]], false],
+      [{ werkstatt: 'aendern', veroeffentlicht: false }, (n) => [['Bearbeiten', seite(n)]], false],
+      [{ werkstatt: 'ansehen', aus_werkstatt: true }, (n) => [['Aufgaben ansehen', seite(n)]], false],
+      [{ werkstatt: 'ansehen', darf_bearbeiten: false }, (n) => [['Aufgaben ansehen', seite(n)]], false],
+      [{ uebernehmbar: true }, (n) => [['Bearbeiten', editor(n)], ['In die Werkstatt übernehmen', seite(n)]], false],
+      [{ uebernehmbar: true, darf_bearbeiten: false }, (n) => [['In die Werkstatt übernehmen', seite(n)]], false],
+      [{}, (n) => [['Bearbeiten', editor(n)]], false],
+      [{ aus_werkstatt: true }, (n) => [['Bearbeiten', editor(n)]], true],
+      [{ aus_werkstatt: true, darf_bearbeiten: false }, () => [], false],
+      [{ aus_werkstatt: true, uebernehmbar: true }, (n) => [['Bearbeiten', editor(n)], ['In die Werkstatt übernehmen', seite(n)]], false],
+    ]
+    const { zeile } = await bereich({ kurse: faelle.map(([mehr], stelle) => kursZeile(stelle + 1, mehr)) })
+
+    faelle.forEach(([, wege, hinweis], stelle) => {
+      const eine = zeile(`Kurs ${stelle + 1}`)
+      const links = Array.from(eine?.querySelectorAll('a') ?? [])
+      expect(links.map((link) => [link.textContent, link.getAttribute('href')])).toEqual(wege(stelle + 1))
+      for (const link of links) {
+        const beschreibung = (link.getAttribute('aria-describedby') ?? '').split(' ')
+        expect(document.getElementById(beschreibung[0])?.textContent).toBe(`Kurs ${stelle + 1}`)
+      }
+      expect(eine?.textContent?.includes('Änderungen im Editor werden')).toBe(hinweis)
+    })
+  })
+
   test('zählt die Besuche, auch die aus anderen Organisationen', async () => {
     const besucht = [{ course_uuid: 'course_k1', titel: 'Kurs 1', begonnen_am: '2026-12-12T09:30:00Z' }]
     const eigene = [person(7, { besucht }), person(8)]
@@ -145,6 +174,21 @@ describe('Kurse', () => {
     ])
     expect(zeile('Kurs 1')?.textContent).not.toContain('ohne Anmeldung')
     expect(knopf('Speichern')).toBeUndefined()
+    expect(seite.activeElement).toBe(wahl('Kurs 1') ?? null)
+  })
+
+  test('die Tastatur kehrt zur Auswahl zurück, auch wenn die Rückfrage längst zu ist, bis gespeichert ist', async () => {
+    const { api, dialog, druecken, knopf, ruhe, seite, wahl } = await bereich({ kurse: [kursZeile(1, { ohne_anmeldung: true })] })
+    let antworten: (_antwort: Response) => void = () => undefined
+    api.statt('PUT kurse/course_k1/sichtbarkeit', () => new Promise<Response>((fertig) => { antworten = fertig }))
+    await druecken('Speichern')
+    await druecken(knopf('Nur bestimmte Personen', dialog()))
+    expect(dialog()).toBeNull()
+    expect(wahl('Kurs 1')?.disabled).toBe(true)
+
+    antworten(new Response(null, { status: 204 }))
+    await ruhe()
+    expect(wahl('Kurs 1')?.disabled).toBe(false)
     expect(seite.activeElement).toBe(wahl('Kurs 1') ?? null)
   })
 

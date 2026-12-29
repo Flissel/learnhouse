@@ -7,7 +7,7 @@ export const kursZeile = (nummer: number, mehr: Partial<VerwaltungsKurs> = {}): 
   spaeter_ohne_anmeldung: false,
   sichtbarkeit: 'bestimmte',
   leitung: [], kundengruppen: [], aus_werkstatt: false, darf_bearbeiten: true, darf_einstellen: true, darf_leitung: true,
-  weitere_besuche: 0, ...mehr,
+  weitere_besuche: 0, werkstatt: null, uebernehmbar: false, ...mehr,
 })
 
 export const person = (user_id: number, mehr: Partial<Person> = {}): Person => ({
