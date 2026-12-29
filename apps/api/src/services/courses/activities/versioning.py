@@ -151,13 +151,8 @@ async def get_activity_versions(
             detail="Course not found",
         )
 
-    deny_if_only_open_to_all(
-        await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
-    )
-
-    from src.services.courses.activities.activities import ist_lektion_vorenthalten  # imports this module
-
-    withheld = await ist_lektion_vorenthalten(request, activity, course, current_user, db_session)
+    # Earlier versions hold what was taken out again: for those who edit the course, not for its readers.
+    await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.UPDATE)
 
     # Get versions with user info
     statement = (
@@ -177,7 +172,7 @@ async def get_activity_versions(
             activity_id=version.activity_id,
             org_id=version.org_id,
             version_number=version.version_number,
-            content={} if withheld else version.content,
+            content=version.content,
             created_by_id=version.created_by_id,
             created_at=version.created_at,
             created_by_username=user.username if user else None,
@@ -221,13 +216,8 @@ async def get_activity_version(
             detail="Course not found",
         )
 
-    deny_if_only_open_to_all(
-        await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
-    )
-
-    from src.services.courses.activities.activities import ist_lektion_vorenthalten  # imports this module
-
-    withheld = await ist_lektion_vorenthalten(request, activity, course, current_user, db_session)
+    # Earlier versions hold what was taken out again: for those who edit the course, not for its readers.
+    await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.UPDATE)
 
     # Get specific version with user info
     statement = (
@@ -252,7 +242,7 @@ async def get_activity_version(
         activity_id=version.activity_id,
         org_id=version.org_id,
         version_number=version.version_number,
-        content={} if withheld else version.content,
+        content=version.content,
         created_by_id=version.created_by_id,
         created_at=version.created_at,
         created_by_username=user.username if user else None,

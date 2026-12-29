@@ -1,4 +1,4 @@
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from datetime import datetime
 import logging
 from typing import Literal
@@ -16,8 +16,15 @@ from src.security.rbac.rbac import (
     authorization_verify_based_on_roles_and_authorship_or_api_token,
     authorization_verify_if_user_is_anon,
 )
-from src.security.org_auth import require_org_role_permission, require_org_membership
+from src.security.org_auth import (
+    get_user_org_role,
+    is_org_admin,
+    require_org_membership,
+    require_org_role_permission,
+)
+from src.security.rbac import AccessAction, check_resource_access
 from src.security.rbac.config import get_resource_config
+from src.security.rbac.listing import is_author
 from src.db.courses.courses import Course
 from src.db.usergroup_resources import UserGroupResource
 from src.db.usergroup_user import UserGroupUser
@@ -208,6 +215,67 @@ async def create_usergroup(
     return usergroup
 
 
+# Whoever may create one of these hands out access to it, and picks the groups for that.
+_KINDS_WITH_GROUPS = ("courses", "podcasts", "communities", "boards", "playgrounds", "folders", "media")
+
+
+async def _works_with_groups(
+    db_session: AsyncSession, current_user: PublicUser | AnonymousUser | InternalUser | APITokenUser, org_id: int
+) -> bool:
+    """Whether this caller needs all groups of the organization to choose from: those who manage groups,
+    may create something groups are linked to, or work on one of its courses."""
+    if isinstance(current_user, (InternalUser, APITokenUser)):
+        return True  # their own rights were checked before
+    if await is_org_admin(current_user.id, org_id, db_session):
+        return True
+    role = await get_user_org_role(current_user.id, org_id, db_session)
+    rights = role.rights if role and isinstance(role.rights, dict) else {}
+    if (rights.get("usergroups") or {}).get("action_update") or any(
+        (rights.get(kind) or {}).get("action_create") for kind in _KINDS_WITH_GROUPS
+    ):
+        return True
+    works_on_course = select(Course.id).where(
+        Course.org_id == org_id, is_author(Course.course_uuid, current_user.id)
+    )
+    return (await db_session.execute(works_on_course.limit(1))).first() is not None
+
+
+async def _shown_groups(
+    db_session: AsyncSession,
+    current_user: PublicUser | AnonymousUser | InternalUser | APITokenUser,
+    org_id: int,
+    usergroups: Sequence[UserGroup],
+) -> Sequence[UserGroup]:
+    """Of these groups of one organization all for whoever works with them, else those the person is in."""
+    if not usergroups or await _works_with_groups(db_session, current_user, org_id):
+        return usergroups
+    own = set((await db_session.execute(
+        select(UserGroupUser.usergroup_id).where(UserGroupUser.user_id == current_user.id)
+    )).scalars().all())
+    return [usergroup for usergroup in usergroups if usergroup.id in own]
+
+
+async def _is_shown_group(
+    db_session: AsyncSession,
+    current_user: PublicUser | AnonymousUser | InternalUser | APITokenUser,
+    usergroup: UserGroup,
+) -> bool:
+    return bool(await _shown_groups(db_session, current_user, usergroup.org_id, [usergroup]))
+
+
+async def _may_open(
+    request: Request, db_session: AsyncSession, current_user: PublicUser | AnonymousUser, resource_uuid: str
+) -> bool:
+    if get_resource_config(resource_uuid) is None:
+        return False
+    try:
+        return (await check_resource_access(
+            request, db_session, current_user, resource_uuid, AccessAction.READ, raise_on_deny=False
+        )).allowed
+    except HTTPException:
+        return False  # the entry is gone, or the organization's sign-in rules keep it closed
+
+
 async def read_usergroup_by_id(
     request: Request,
     db_session: AsyncSession,
@@ -234,6 +302,12 @@ async def read_usergroup_by_id(
         org_id=usergroup.org_id,
     )
 
+    if not await _is_shown_group(db_session, current_user, usergroup):
+        raise HTTPException(
+            status_code=403,
+            detail="You are not in this UserGroup",
+        )
+
     usergroup = UserGroupRead.model_validate(usergroup)
 
     return usergroup
@@ -255,12 +329,14 @@ async def get_users_linked_to_usergroup(
             detail="UserGroup not found",
         )
 
+    # Who is in a group is for those who manage it, not for its members. A token needs
+    # the right it was given for reading groups.
     # RBAC check — scoped to the usergroup's org to prevent cross-org IDOR
     await rbac_check(
         request,
         usergroup_uuid=usergroup.usergroup_uuid,
         current_user=current_user,
-        action="read",
+        action="read" if isinstance(current_user, APITokenUser) else "update",
         db_session=db_session,
         org_id=usergroup.org_id,
     )
@@ -301,7 +377,10 @@ async def read_usergroups_by_org_id(
         db_session=db_session,
     )
 
-    usergroups = [UserGroupRead.model_validate(usergroup) for usergroup in usergroups]
+    usergroups = [
+        UserGroupRead.model_validate(usergroup)
+        for usergroup in await _shown_groups(db_session, current_user, org_id, usergroups)
+    ]
 
     return usergroups
 
@@ -360,7 +439,10 @@ async def get_usergroups_by_resource(
     statement = select(UserGroup).where(UserGroup.id.in_(usergroup_ids))  # type: ignore
     usergroups = (await db_session.execute(statement)).scalars().all()
 
-    return [UserGroupRead.model_validate(ug) for ug in usergroups]
+    return [
+        UserGroupRead.model_validate(ug)
+        for ug in await _shown_groups(db_session, current_user, target_org_id, usergroups)
+    ]
 
 
 async def get_resources_by_usergroup(
@@ -389,12 +471,23 @@ async def get_resources_by_usergroup(
         org_id=usergroup.org_id,
     )
 
+    if not await _is_shown_group(db_session, current_user, usergroup):
+        raise HTTPException(
+            status_code=403,
+            detail="You are not in this UserGroup",
+        )
+
     statement = select(UserGroupResource).where(
         UserGroupResource.usergroup_id == usergroup_id
     )
     usergroup_resources = (await db_session.execute(statement)).scalars().all()
 
-    return [ugr.resource_uuid for ugr in usergroup_resources]
+    uuids = [ugr.resource_uuid for ugr in usergroup_resources]
+    if isinstance(current_user, (InternalUser, APITokenUser)) or await is_org_admin(
+        current_user.id, usergroup.org_id, db_session
+    ):
+        return uuids
+    return [uuid for uuid in uuids if await _may_open(request, db_session, current_user, uuid)]
 
 
 async def update_usergroup_by_id(

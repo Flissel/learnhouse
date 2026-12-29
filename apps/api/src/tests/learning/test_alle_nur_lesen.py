@@ -143,10 +143,12 @@ async def _verwaltendes_lesen(db, user) -> dict[str, int]:
         }
 
 
-@pytest.mark.parametrize("wer, status", [(w, 403) for w in NUR_ALLE] + [(w, 200) for w in WIE_BISHER])
-async def test_verwaltendes_lesen(db, bestand, wer, status) -> None:
+@pytest.mark.parametrize("wer", NUR_ALLE + WIE_BISHER)
+async def test_verwaltendes_lesen(db, bestand, wer) -> None:
     ergebnis = await _verwaltendes_lesen(db, bestand[wer])
-    assert set(ergebnis.values()) == {status}, ergebnis
+    fuer_lesende = {"stand", "beteiligte"} if wer in WIE_BISHER else set()
+    erlaubt = set(ergebnis) if wer in DARF_AENDERN else fuer_lesende
+    assert ergebnis == {weg: 200 if weg in erlaubt else 403 for weg in ergebnis}
 
 
 @pytest.mark.parametrize("wer", NUR_ALLE + WIE_BISHER)
@@ -223,8 +225,8 @@ async def _autoren(db, user, nur: tuple[str, ...] | None = None) -> dict[str, di
     return ergebnis
 
 
-@pytest.mark.parametrize("wer", NUR_ALLE)
-async def test_autoren_ohne_kontodaten_fuer_alle(db, bestand, wer) -> None:
+@pytest.mark.parametrize("wer", NUR_ALLE + WIE_BISHER)
+async def test_autoren_ohne_kontodaten(db, bestand, wer) -> None:
     autoren = await _autoren(db, bestand[wer])
     assert {"kurs", "nummer", "meta"} <= set(autoren)
     for weg, person in autoren.items():
@@ -232,17 +234,17 @@ async def test_autoren_ohne_kontodaten_fuer_alle(db, bestand, wer) -> None:
         assert person["first_name"] == "autorin"
 
 
-async def test_listen_ohne_kontodaten_fuer_alle(db, org, bestand) -> None:
+async def test_listen_ohne_kontodaten(db, org, bestand) -> None:
     """The lists show the course to people of other providers, but not to whoever is a member nowhere."""
     await db.execute(delete(UserGroupResource).where(UserGroupResource.resource_uuid == KURS))
     await db.commit()
 
     assert await _autoren(db, bestand["ohne_mitgliedschaft"], nur=("liste", "suche")) == {}
-    for wer, erwartet in (("teilnehmend_b", False), ("teilnehmend_a", True), ("autorin", True), ("admin_a", True)):
+    for wer in ("teilnehmend_b", "teilnehmend_a", "autorin", "admin_a"):
         personen = await _autoren(db, bestand[wer], nur=("liste", "suche"))
         assert set(personen) == {"liste", "suche"}, wer
         for weg, person in personen.items():
-            assert ("email" in person) is erwartet, (wer, weg)
+            assert "email" not in person, (wer, weg)
 
     await _regel(db, org.id)  # the lists ignore sign-in rules today, and must not start failing on them
     for person in (await _autoren(db, bestand["teilnehmend_b"], nur=("liste", "suche"))).values():
@@ -254,13 +256,7 @@ async def test_listen_zeigen_entwurf_nur_der_autorin(db, kurs, bestand) -> None:
     await db.commit()
     assert await _autoren(db, bestand["teilnehmend_a"], nur=("liste", "suche")) == {}
     personen = await _autoren(db, bestand["autorin"], nur=("liste", "suche"))
-    assert [p["email"] for p in personen.values()] == ["autorin@example.com"] * 2
-
-
-@pytest.mark.parametrize("wer", WIE_BISHER)
-async def test_autoren_bleiben_vollstaendig_fuer_alle_anderen(db, bestand, wer) -> None:
-    for weg, person in (await _autoren(db, bestand[wer])).items():
-        assert person["email"] == "autorin@example.com" and "is_superadmin" in person, weg
+    assert [p["username"] for p in personen.values()] == ["autorin"] * 2
 
 
 # 4: locked lessons ----------------------------------------------------------
@@ -306,8 +302,8 @@ async def test_gesperrte_lektion_auf_jedem_leseweg(db, org, bestand, gesperrt) -
                        ("lehrkraft_gruppe", True), ("autorin", True), ("admin_a", True)):
         wege = await _lesewege(db, bestand[wer])
         assert set(wege.values()) == {offen}, (wer, wege)
-        if wer != "teilnehmend_b":
-            assert await _fassungen(db, bestand[wer]) == {offen}, wer
+        if wer in DARF_AENDERN:
+            assert await _fassungen(db, bestand[wer]) == {True}, wer
     assert (await get_activity(_request(), LEKTION, bestand["teilnehmend_b"], db)).is_locked is True
 
 

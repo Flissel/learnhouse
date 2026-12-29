@@ -10,6 +10,7 @@ Follows the same pattern as upload_content.py and frontend media.ts:
 import functools
 import logging
 import os
+import re
 import threading
 from typing import Optional
 import boto3
@@ -273,6 +274,14 @@ def list_directory(dir_path: str) -> list[str]:
                 if os.path.isfile(os.path.join(dir_path, f))
             ]
         return []
+
+
+_LEARNER_SUBMISSION = re.compile(r"(?:^|/)assignments/[^/]+/tasks/[^/]+/subs/")
+
+
+def is_learner_submission(path: str) -> bool:
+    """Whether this path below a lesson's directory is a file handed in by a learner, or their folder ("…/subs/")."""
+    return bool(_LEARNER_SUBMISSION.search(path.replace("\\", "/")))
 
 
 def walk_directory(base_path: str):

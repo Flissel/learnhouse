@@ -28,7 +28,7 @@ from src.db.users import PublicUser, AnonymousUser, APITokenUser
 from src.security.rbac import check_resource_access, AccessAction
 
 from .models import ExportManifest, ExportCourseInfo
-from .storage_utils import read_file_content, list_directory, walk_directory
+from .storage_utils import is_learner_submission, read_file_content, list_directory, walk_directory
 
 # File extensions that are already compressed — use ZIP_STORED to skip
 # re-compression, saving significant CPU on large media files.
@@ -342,6 +342,7 @@ def _export_directory_to_zip(
     """
     Recursively export a directory to the ZIP archive.
     Reads from configured storage (filesystem or S3) based on content_delivery setting.
+    Leaves out what learners handed in: a package goes to other people.
     Skips re-compression for already-compressed media files to save CPU.
     """
     # walk_directory yields POSIX roots (#842); normalize defensively and join
@@ -351,6 +352,8 @@ def _export_directory_to_zip(
         for filename in files:
             file_path = f"{root.rstrip('/')}/{filename}".replace("\\", "/")
             rel_path = file_path.removeprefix(source_prefix)
+            if is_learner_submission(rel_path):
+                continue
             content = read_file_content(file_path)
             if content:
                 entry_path = f"{zip_path}/{rel_path}"

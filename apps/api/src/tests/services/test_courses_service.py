@@ -1768,7 +1768,8 @@ class TestGetUserCoursesAndRights:
 
             _copy_storage_directory("srcdir", "dstdir")
 
-        mock_copytree.assert_called_once_with("srcdir", "dstdir", dirs_exist_ok=True)
+        assert mock_copytree.call_args.args == ("srcdir", "dstdir")
+        assert mock_copytree.call_args.kwargs["dirs_exist_ok"] is True
 
         class _FakePaginator:
             def paginate(self, Bucket, Prefix):  # noqa: N803

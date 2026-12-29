@@ -938,7 +938,9 @@ class ResourceAccessChecker:
         # every other tenant. Membership in the owning org is what the setting is
         # understood to mean.
         if not usergroup_resources:
-            allowed = await self._is_member_of_resource_org(resource_uuid, user_id)
+            allowed = await self._is_member_of_resource_org(
+                resource_uuid, user_id
+            ) and not await self._is_in_closed_folder(resource_uuid, user_id)
             self._usergroup_cache[cache_key] = allowed
             return allowed
 
@@ -953,6 +955,29 @@ class ResourceAccessChecker:
         result = membership is not None
         self._usergroup_cache[cache_key] = result
         return result
+
+    async def _is_in_closed_folder(self, resource_uuid: str, user_id: int) -> bool:
+        """Do the groups of a folder keep this person from the folder or file inside it?
+
+        Asked where the entry has no groups of its own. For a file any one of its folders is enough.
+        """
+        config = get_resource_config(resource_uuid)
+        if not config or config.resource_type not in ("folders", "media"):
+            return False
+        resource = await self._get_resource(resource_uuid, config)
+        if resource is None:
+            return False
+
+        from src.db.folders.folder_content import FolderContent
+        from src.security.rbac.listing import closed_folder_ids  # imports this module
+
+        closed = await closed_folder_ids(self.db_session, user_id, resource.org_id)
+        if config.resource_type == "folders":
+            return resource.id in closed
+        places = (await self.db_session.execute(
+            select(FolderContent.folder_id).where(FolderContent.resource_uuid == resource_uuid)
+        )).scalars().all()
+        return not closed.isdisjoint(places)
 
     async def _is_member_of_resource_org(self, resource_uuid: str, user_id: int) -> bool:
         """Is the caller a member of the organization that owns this resource?

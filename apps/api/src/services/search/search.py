@@ -21,6 +21,7 @@ from src.services.search.normalization import (
 )
 from src.security.auth import resolve_acting_user_id
 from src.security.org_auth import is_org_member
+from src.security.rbac.listing import listed_to
 
 
 class SearchDiscussionRead(DiscussionRead):
@@ -140,8 +141,9 @@ async def search_across_org(
     - Anonymous users see public content only; they cannot search users.
     - Authenticated non-members see public content only; they cannot search users.
     - Org members additionally see org-scoped non-public content where the
-      resource itself doesn't restrict it further (e.g. unpublished items and
-      usergroup-restricted playgrounds are always excluded from search).
+      resource itself doesn't restrict it further: what is linked to user groups
+      shows only to them, its authors and the admins. Unpublished items and
+      usergroup-restricted playgrounds are always excluded from search.
     - User hits are serialized as ``UserReadPublic``, never ``UserRead``: search
       is open to every member, so it must not expose the PII the dedicated
       member directory restricts to admins.
@@ -200,6 +202,7 @@ async def search_across_org(
         select(Folder)
         .where(Folder.org_id == org.id)
         .where(_ilike_any([Folder.name, Folder.description], pattern))
+        .where(await listed_to(db_session, current_user, org.id, Folder.folder_uuid))
     )
     if only_public:
         folders_q = folders_q.where(Folder.public == sa_true())
@@ -240,10 +243,12 @@ async def search_across_org(
         users, total_users = await _paginate_and_count(db_session, users_q, page, limit)
 
     # ── Communities ──────────────────────────────────────────────────────────
+    listed_communities = await listed_to(db_session, current_user, org.id, Community.community_uuid)
     communities_q = (
         select(Community)
         .where(Community.org_id == org.id)
         .where(_ilike_any([Community.name, Community.description], pattern))
+        .where(listed_communities)
     )
     if only_public:
         communities_q = communities_q.where(Community.public == sa_true())
@@ -257,6 +262,7 @@ async def search_across_org(
         .join(Community, Community.id == Discussion.community_id)
         .where(Discussion.org_id == org.id)
         .where(_ilike_any([Discussion.title, Discussion.content], pattern))
+        .where(listed_communities)
     )
     if only_public:
         discussions_q = discussions_q.where(Community.public == sa_true())
@@ -292,6 +298,7 @@ async def search_across_org(
         .where(Podcast.org_id == org.id)
         .where(Podcast.published == sa_true())
         .where(_ilike_any([Podcast.name, Podcast.description, Podcast.tags], pattern))
+        .where(await listed_to(db_session, current_user, org.id, Podcast.podcast_uuid))
     )
     if only_public:
         podcasts_q = podcasts_q.where(Podcast.public == sa_true())

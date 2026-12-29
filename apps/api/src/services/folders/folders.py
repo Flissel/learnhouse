@@ -1,3 +1,4 @@
+from collections.abc import Collection
 from datetime import datetime
 from typing import List, Optional, Sequence
 from uuid import uuid4
@@ -25,6 +26,7 @@ from src.db.resource_authors import (
 )
 from src.security.auth import resolve_acting_user_id
 from src.security.org_auth import is_org_member, require_org_membership
+from src.security.rbac.listing import closed_folder_ids_for, listed_to
 from src.security.rbac import (
     AccessAction,
     AccessContext,
@@ -167,7 +169,7 @@ def _public_resource_dump(resource) -> dict:
 
     if isinstance(resource, Media):
         return MediaRead.model_validate(resource, from_attributes=True).model_dump()
-    return resource.model_dump()
+    return resource.model_dump(exclude={"ydoc_state"})  # a board's drawing is for the board itself
 
 
 async def _readable_courses(
@@ -214,9 +216,13 @@ async def _shown_resources(
     shown: dict[str, tuple[str, object]] = {}
     for prefix, uuids in by_prefix.items():
         resource_type, model, uuid_field = registry[prefix]
-        resources = (
-            await db_session.execute(select(model).where(getattr(model, uuid_field).in_(uuids)))
-        ).scalars().all()
+        uuid_column = getattr(model, uuid_field)
+        statement = select(model).where(uuid_column.in_(uuids))
+        if resource_type != "courses":  # courses are asked one by one below
+            statement = statement.where(
+                await listed_to(db_session, current_user, content_rows[0].org_id, uuid_column)
+            )
+        resources = (await db_session.execute(statement)).scalars().all()
         beyond_public: set[str] = set()
         if resource_type == "courses" and not include_private:
             # "alle" reaches past the provider's own members
@@ -249,6 +255,9 @@ async def _total_items(
     subfolders = select(Folder.parent_folder_id).where(Folder.parent_folder_id.in_(totals))
     if not include_private:
         subfolders = subfolders.where(Folder.public == True)  # noqa: E712
+    subfolders = subfolders.where(
+        await listed_to(db_session, current_user, folders[0].org_id, Folder.folder_uuid)
+    )
     for parent_id in (await db_session.execute(subfolders)).scalars():
         totals[parent_id] += 1
 
@@ -312,13 +321,16 @@ async def _folder_chain(db_session: AsyncSession, folder: Folder) -> List[Folder
 
 
 async def _build_breadcrumbs(
-    db_session: AsyncSession, folder: Folder, include_private: bool = True
+    db_session: AsyncSession, folder: Folder, include_private: bool = True, closed: Collection[int] = ()
 ) -> List[FolderBreadcrumb]:
-    """The way to the folder; without `include_private` only from below its nearest private ancestor."""
+    """The way to the folder, only from below its nearest ancestor the caller may not know of:
+    one of the `closed`, or without `include_private` a private one."""
     chain = await _folder_chain(db_session, folder)
-    if not include_private:
-        private = [i for i, ancestor in enumerate(chain[:-1]) if not ancestor.public]
-        chain = chain[private[-1] + 1:] if private else chain
+    hidden = [
+        i for i, ancestor in enumerate(chain[:-1])
+        if ancestor.id in closed or not (include_private or ancestor.public)
+    ]
+    chain = chain[hidden[-1] + 1:] if hidden else chain
     return [FolderBreadcrumb(folder_uuid=f.folder_uuid, name=f.name) for f in chain]
 
 
@@ -331,7 +343,11 @@ async def _folder_to_read(
 ) -> FolderRead:
     sort_mode = await _get_folders_sort_mode(db_session, folder.org_id)
     sub_stmt = _apply_folder_sort(
-        select(Folder).where(Folder.parent_folder_id == folder.id), sort_mode
+        select(Folder).where(
+            Folder.parent_folder_id == folder.id,
+            await listed_to(db_session, current_user, folder.org_id, Folder.folder_uuid),
+        ),
+        sort_mode,
     )
     sub_rows = [
         sub for sub in (await db_session.execute(sub_stmt)).scalars().all()
@@ -357,7 +373,10 @@ async def _folder_to_read(
         **folder.model_dump(),
         subfolders=subfolders,
         items=items,
-        breadcrumbs=await _build_breadcrumbs(db_session, folder, include_private),
+        breadcrumbs=await _build_breadcrumbs(
+            db_session, folder, include_private,
+            await closed_folder_ids_for(db_session, current_user, folder.org_id),
+        ),
         total_items=len(subfolders) + len(items),
     )
 
@@ -633,6 +652,7 @@ async def get_folders(
     statement = select(Folder).where(
         Folder.org_id == int(org_id),
         Folder.parent_folder_id == parent_id,
+        await listed_to(db_session, current_user, int(org_id), Folder.folder_uuid),
     )
     if not include_private:
         statement = statement.where(Folder.public == True)  # noqa: E712
@@ -955,7 +975,7 @@ async def search_library(
         """The first place the caller may know of: all of its folders are public, or it is the root."""
         for place in places:
             chain = await folder_chain(place.folder_id)
-            if include_private or all(f.public for f in chain):
+            if all((include_private or f.public) and f.id not in closed for f in chain):
                 return [
                     FolderBreadcrumb(folder_uuid=f.folder_uuid, name=f.name).model_dump() for f in chain
                 ]
@@ -965,7 +985,9 @@ async def search_library(
     fstmt = select(Folder).where(
         Folder.org_id == int(org_id),
         func.lower(Folder.name).like(like),
+        await listed_to(db_session, current_user, int(org_id), Folder.folder_uuid),
     )
+    closed = await closed_folder_ids_for(db_session, current_user, int(org_id))
     if not include_private:
         fstmt = fstmt.where(Folder.public == True)  # noqa: E712
     folder_rows = (await db_session.execute(fstmt)).scalars().all()
@@ -973,7 +995,7 @@ async def search_library(
     totals = await _total_items(request, current_user, db_session, folder_rows, include_private)
     folder_results = []
     for f in folder_rows:
-        crumbs = await _build_breadcrumbs(db_session, f, include_private)
+        crumbs = await _build_breadcrumbs(db_session, f, include_private, closed)
         d = f.model_dump()
         # parent path = breadcrumb chain excluding the folder itself
         d["path"] = [c.model_dump() for c in crumbs[:-1]]

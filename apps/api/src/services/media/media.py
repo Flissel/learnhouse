@@ -26,6 +26,7 @@ from src.security.auth import resolve_acting_user_id
 from src.security.file_validation import EXT_TO_CANONICAL_MIME
 from src.security.org_auth import is_org_member, require_org_role_permission
 from src.security.rbac import check_resource_access, AccessAction
+from src.security.rbac.listing import listed_to
 from src.services.media.media_access import media_in_any_private_folder
 from src.services.utils.upload_content import upload_file
 
@@ -255,19 +256,12 @@ async def get_media_list(
     # opens up the private library. A logged-in non-member sees exactly what an
     # anonymous visitor sees, so `org_id` in the URL is not a way in.
     restricted = not user_id or not await is_org_member(user_id, org_id_int, db_session)
-    statement = select(Media).where(Media.org_id == org_id_int)
+    statement = select(Media).where(
+        Media.org_id == org_id_int,
+        await listed_to(db_session, current_user, org_id_int, Media.media_uuid),
+    )
     if restricted:
         statement = statement.where(Media.public == True)  # noqa: E712
-        # Most-restrictive: also hide media that sit in any private folder.
-        from src.db.folders.folder_content import FolderContent
-        from src.db.folders.folders import Folder
-
-        private_media = (
-            select(FolderContent.resource_uuid)
-            .join(Folder, Folder.id == FolderContent.folder_id)
-            .where(Folder.public == False)  # noqa: E712
-        )
-        statement = statement.where(Media.media_uuid.not_in(private_media))
     statement = statement.offset((page - 1) * limit).limit(limit)
     media_items = (await db_session.execute(statement)).scalars().all()
     return [MediaRead.model_validate(m) for m in media_items]
