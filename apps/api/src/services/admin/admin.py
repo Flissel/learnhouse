@@ -1822,7 +1822,9 @@ async def update_user_profile(
     await require_creator_may(db_session, token_user, "users", "action_update", maintainers=True)
     user = await _get_user_in_org(user_id, token_user.org_id, db_session)
 
-    if any(updates.get(field) not in (None, getattr(user, field)) for field in ("email", "username")):
+    if user.is_superadmin or any(
+        updates.get(field) not in (None, getattr(user, field)) for field in ("email", "username")
+    ):
         await _check_token_reaches_account(token_user, user_id, db_session)
 
     if "email" in updates and updates["email"] != user.email:

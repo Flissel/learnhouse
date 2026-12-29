@@ -103,11 +103,19 @@ async def test_mit_mindestens_gleichen_rechten_wie_bisher(db, leute, ziele, wer,
     assert (await _stand(db, ziel) is None) == (erwartet == 200)
 
 
-@pytest.mark.parametrize("wen", ["admin", "root", "admin_in_b"])
+@pytest.mark.parametrize("wen", ["admin", "admin_in_b"])
 async def test_name_und_bild_bleiben_aenderbar(db, leute, ziele, wen) -> None:  # noqa: F811
     ziel = ziele[wen]
     assert await _aendern(db, leute["maintainer"], ziel, first_name="Anders", avatar_image="bild.png") == 200
     assert (await _stand(db, ziel))[:3] == (ziel.email, ziel.username, "Anders")
+
+
+@pytest.mark.parametrize("wer, erwartet", [("maintainer", 403), ("admin", 403), ("root", 200)])
+async def test_ein_root_konto_aendert_nur_root(db, leute, ziele, wer, erwartet) -> None:  # noqa: F811
+    """Not even its name: no provider renames whoever runs the platform."""
+    ziel, vorher = ziele["root"], await _stand(db, ziele["root"])
+    assert await _aendern(db, leute[wer], ziel, first_name="Anders", bio="Anders") == erwartet
+    assert (await _stand(db, ziel) == vorher) == (erwartet == 403)
 
 
 @pytest.mark.parametrize("wer", ["admin", "root", "admin_in_b", "teilnehmend"])
@@ -141,7 +149,7 @@ async def test_schluessel_uebernimmt_kein_konto(db, leute, ziele, ersteller, wen
         assert await _status(weg) == 403
     assert await _stand(db, ziel) == vorher
     gleich = {"email": ziel.email, "username": ziel.username, "first_name": "Anders"}
-    assert await _status(update_user_profile(schluessel, ziel.id, gleich, db)) == 200
+    assert await _status(update_user_profile(schluessel, ziel.id, gleich, db)) == (403 if wen == "root" else 200)
 
 
 async def test_schluessel_aendert_teilnehmende_des_anbieters(db, leute, ziele) -> None:  # noqa: F811

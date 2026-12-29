@@ -543,8 +543,9 @@ async def update_user(
     # RBAC check
     await rbac_check(request, current_user, "update", user.user_uuid, db_session)
 
-    # SECURITY: these two are what the account is signed in and recovered with
-    if (user_object.email, user_object.username) != (user.email, user.username):
+    # SECURITY: these two are what the account is signed in and recovered with. Of a superadmin's
+    # account nobody else changes anything, the name included.
+    if user.is_superadmin or (user_object.email, user_object.username) != (user.email, user.username):
         await require_may_change_account(db_session, current_user.id, user_id)
 
     # Reject phishing links in display-name fields on profile update.
