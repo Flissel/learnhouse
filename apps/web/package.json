@@ -175,7 +175,7 @@
     "@tiptap/extension-bubble-menu": "3.30.6",
     "@tiptap/extension-floating-menu": "3.30.6",
     "prosemirror-view": "1.42.9",
-    "prosemirror-model": "1.25.11",
+    "prosemirror-model": "1.25.13",
     "nth-check": ">=2.0.1",
     "dompurify": ">=3.5.2",
     "postcss": ">=8.4.31",
