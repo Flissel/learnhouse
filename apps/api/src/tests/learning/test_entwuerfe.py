@@ -98,8 +98,10 @@ async def test_entwurf_fehlt_in_den_listen(db, kurs, entwurf) -> None:  # noqa: 
 
 
 async def test_fassungen_eines_entwurfs(db, entwurf) -> None:
-    for wer, offen in (("teilnehmend_a", False), ("lehrkraft_gruppe", False), ("autorin", True), ("admin_a", True)):
-        assert await _fassungen(db, entwurf[wer]) == {offen}, wer
+    for wer in ("teilnehmend_a", "lehrkraft_gruppe"):
+        assert await _status(_fassungen(db, entwurf[wer])) == 403, wer
+    for wer in ("autorin", "admin_a"):
+        assert await _fassungen(db, entwurf[wer]) == {True}, wer
 
 
 @pytest.mark.parametrize("rechte, status", [
