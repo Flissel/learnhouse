@@ -268,12 +268,15 @@ function OrgUserGroups() {
 // Component to fetch and display member count for a usergroup
 function MemberCountBadge({ usergroup_id, org_id, access_token }: { usergroup_id: number, org_id: number, access_token: string }) {
     const { t } = useTranslation()
-    const { data: users } = useQuery({
+    const { data: users, isError } = useQuery({
         queryKey: ['usergroup', usergroup_id, 'users', org_id],
         queryFn: () => apiFetch(`${getAPIUrl()}usergroups/${usergroup_id}/users?org_id=${org_id}`, access_token),
         enabled: !!access_token,
         staleTime: 60_000,
     })
+
+    // Not everyone who sees the group may see who is in it; no number is better than a wrong one.
+    if (isError) return null
 
     const count = users?.length || 0
 
