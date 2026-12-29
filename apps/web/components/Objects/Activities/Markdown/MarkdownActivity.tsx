@@ -3,35 +3,12 @@ import React, { useState, useEffect, useCallback } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
-import rehypeRaw from 'rehype-raw'
 import { WarningCircle, ArrowClockwise, FloppyDisk, MarkdownLogo, SpinnerGap } from '@phosphor-icons/react'
 import { updateActivity } from '@services/courses/activities'
 import toast from 'react-hot-toast'
 import { darfSchreiben } from '@/lib/auth/schreibschutz'
+import { MARKDOWN_SOURCE_ERROR, markdownSourceUrl } from '@/lib/markdown/source'
 import 'github-markdown-css/github-markdown-light.css'
-
-function toRawUrl(url: string): string {
-  // GitHub: github.com/user/repo/blob/branch/path -> raw.githubusercontent.com/user/repo/branch/path
-  const ghMatch = url.match(
-    /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/
-  )
-  if (ghMatch) {
-    return `https://raw.githubusercontent.com/${ghMatch[1]}/${ghMatch[2]}/${ghMatch[3]}`
-  }
-  // GitLab: gitlab.com/user/repo/-/blob/branch/path -> gitlab.com/user/repo/-/raw/branch/path
-  const glMatch = url.match(/^(https?:\/\/gitlab\.com\/.+)\/-\/blob\/(.+)$/)
-  if (glMatch) {
-    return `${glMatch[1]}/-/raw/${glMatch[2]}`
-  }
-  // Bitbucket: bitbucket.org/user/repo/src/branch/path -> bitbucket.org/user/repo/raw/branch/path
-  const bbMatch = url.match(
-    /^(https?:\/\/bitbucket\.org\/[^/]+\/[^/]+)\/src\/(.+)$/
-  )
-  if (bbMatch) {
-    return `${bbMatch[1]}/raw/${bbMatch[2]}`
-  }
-  return url
-}
 
 interface MarkdownActivityProps {
   activity: any
@@ -61,7 +38,8 @@ function MarkdownActivity({ activity, editable = false, accessToken, style }: Ma
     setLoading(true)
     setError(null)
     try {
-      const rawUrl = toRawUrl(url)
+      const rawUrl = markdownSourceUrl(url)
+      if (!rawUrl) throw new Error(MARKDOWN_SOURCE_ERROR)
       const res = await fetch(rawUrl)
       if (!res.ok) {
         throw new Error(`Failed to fetch markdown (${res.status})`)
@@ -81,6 +59,10 @@ function MarkdownActivity({ activity, editable = false, accessToken, style }: Ma
 
   const handleSaveUrl = async () => {
     if (!editUrl.trim() || !darfSchreiben(accessToken, toast.error)) return
+    if (!markdownSourceUrl(editUrl)) {
+      toast.error(MARKDOWN_SOURCE_ERROR)
+      return
+    }
     setSaving(true)
     try {
       const res = await updateActivity(
@@ -106,7 +88,8 @@ function MarkdownActivity({ activity, editable = false, accessToken, style }: Ma
     )
   }
 
-  if (error) {
+  // Who may edit keeps the address field, or a lesson with an unusable address could not be repaired.
+  if (error && !editable) {
     return (
       <div className="flex flex-col items-center justify-center py-20 gap-4">
         <WarningCircle size={40} className="text-red-400" />
@@ -149,8 +132,10 @@ function MarkdownActivity({ activity, editable = false, accessToken, style }: Ma
         </div>
       )}
 
+      {error && <p className="py-3 text-sm text-red-500">{error}</p>}
+
       <div className="markdown-body" style={style ? { backgroundColor: 'transparent', color: 'inherit' } : undefined}>
-        <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw, rehypeHighlight]}>
+        <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]}>
           {markdown || ''}
         </ReactMarkdown>
       </div>

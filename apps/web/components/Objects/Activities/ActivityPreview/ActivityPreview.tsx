@@ -13,6 +13,7 @@ import { useOrg } from '@components/Contexts/OrgContext'
 import { useCourse } from '@components/Contexts/CourseContext'
 import { getActivity } from '@services/courses/activities'
 import { getActivityBlockMediaDirectory } from '@services/media/media'
+import { MARKDOWN_SOURCE_ERROR, markdownSourceUrl } from '@/lib/markdown/source'
 import { Loader2 } from 'lucide-react'
 
 // Shared, lightweight activity preview. Two surfaces:
@@ -221,16 +222,6 @@ function hasAnyRenderableContent(content: any): boolean {
 // Markdown rendering (used for SUBTYPE_DYNAMIC_MARKDOWN + assignments)
 // ──────────────────────────────────────────────────────────────────────────
 
-function toRawUrl(url: string): string {
-  const gh = url.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/)
-  if (gh) return `https://raw.githubusercontent.com/${gh[1]}/${gh[2]}/${gh[3]}`
-  const gl = url.match(/^(https?:\/\/gitlab\.com\/.+)\/-\/blob\/(.+)$/)
-  if (gl) return `${gl[1]}/-/raw/${gl[2]}`
-  const bb = url.match(/^(https?:\/\/bitbucket\.org\/[^/]+\/[^/]+)\/src\/(.+)$/)
-  if (bb) return `${bb[1]}/raw/${bb[2]}`
-  return url
-}
-
 const markdownComponents: MarkdownComponents = {
   h1: ({ node: _node, ...p }) => <h1 className="text-base font-bold text-gray-800 mt-3 mb-1" {...p} />,
   h2: ({ node: _node, ...p }) => <h2 className="text-sm font-bold text-gray-800 mt-3 mb-1" {...p} />,
@@ -309,9 +300,14 @@ function MarkdownPreview({ url }: { url: string }) {
       setState({ kind: 'error', message: 'No markdown URL configured' })
       return
     }
+    const rawUrl = markdownSourceUrl(url)
+    if (!rawUrl) {
+      setState({ kind: 'error', message: MARKDOWN_SOURCE_ERROR })
+      return
+    }
     let cancelled = false
     setState({ kind: 'loading' })
-    fetch(toRawUrl(url))
+    fetch(rawUrl)
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         return res.text()

@@ -89,16 +89,8 @@ const nextConfig = {
   reactStrictMode: false,
   output: 'standalone',
   images: {
-    remotePatterns: [
-      {
-        protocol: 'http',
-        hostname: '**',
-      },
-      {
-        protocol: 'https',
-        hostname: '**',
-      },
-    ],
+    // Every next/image source is a bundled file; the image route fetches nothing from other hosts.
+    remotePatterns: [],
   },
   experimental: {
     optimizePackageImports: [

@@ -2,6 +2,8 @@ import React, { useState } from 'react'
 import * as Form from '@radix-ui/react-form'
 import BarLoader from 'react-spinners/BarLoader'
 import { MarkdownLogo } from '@phosphor-icons/react'
+import toast from 'react-hot-toast'
+import { MARKDOWN_SOURCE_ERROR, markdownSourceUrl } from '@/lib/markdown/source'
 
 function MarkdownActivityModal({ submitActivity, chapterId, course }: any) {
   const [activityName, setActivityName] = useState('')
@@ -11,6 +13,10 @@ function MarkdownActivityModal({ submitActivity, chapterId, course }: any) {
 
   const handleSubmit = async (e: any) => {
     e.preventDefault()
+    if (!markdownSourceUrl(markdownUrl)) {
+      toast.error(MARKDOWN_SOURCE_ERROR)
+      return
+    }
     setIsSubmitting(true)
     await submitActivity({
       name: activityName,
