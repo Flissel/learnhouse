@@ -4,10 +4,12 @@ import ConfirmationModal from '@components/Objects/StyledElements/ConfirmationMo
 import Modal from '@components/Objects/StyledElements/Modal/Modal'
 import { getAPIUrl } from '@services/config/config'
 import { unLinkResourcesToUserGroup } from '@services/usergroups/usergroups'
-import { apiFetch } from '@services/utils/ts/requests'
+import { apiFetch, detailText } from '@services/utils/ts/requests'
+import Link from 'next/link'
 import { Check, Globe, SquareUserRound, Users, X } from 'lucide-react'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 import { useOrg } from '@components/Contexts/OrgContext'
+import useAdminStatus from '@components/Hooks/useAdminStatus'
 import React, { useEffect, useState, useRef, useCallback } from 'react'
 import toast from 'react-hot-toast'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -30,6 +32,7 @@ type AccessCardProps = {
 
 const AccessCard = React.forwardRef<HTMLDivElement, AccessCardProps>(
     function AccessCard({ icon: Icon, title, description, selected, className, ...rest }, ref) {
+        const { t } = useTranslation()
         return (
             <div
                 ref={ref}
@@ -51,7 +54,7 @@ const AccessCard = React.forwardRef<HTMLDivElement, AccessCardProps>(
                         <span className="w-4 h-4 rounded-full bg-indigo-600 flex items-center justify-center">
                             <Check size={10} strokeWidth={3.5} className="text-white" />
                         </span>
-                        <span>Active</span>
+                        <span>{t('dashboard.courses.access.public.active')}</span>
                     </div>
                 )}
 
@@ -158,6 +161,10 @@ function EditCourseAccess(_props: EditCourseAccessProps) {
                     <p className="text-sm text-gray-500 mt-0.5">
                         {t('dashboard.courses.access.subtitle')}
                     </p>
+                    <p className="text-sm text-gray-500 mt-2">
+                        Wer den Kurs in VibeMind sieht, stellen Sie in der{' '}
+                        <Link className="text-indigo-600 underline" href="/verwaltung">Verwaltung</Link> ein.
+                    </p>
                 </div>
 
                 {/* Access type cards */}
@@ -224,6 +231,9 @@ function EditCourseAccess(_props: EditCourseAccessProps) {
                             </>
                         )}
                     </div>
+                    {courseStructure.sichtbarkeit === 'alle' && courseStructure.published && (
+                        <p className="mt-3 text-sm text-gray-600">Alle in VibeMind können diesen Kurs lesen.</p>
+                    )}
                 </div>
 
                 {/* User groups (Users-table styled) */}
@@ -241,6 +251,10 @@ function UserGroupsSection({ usergroups }: { usergroups: any[] }) {
     const access_token = session?.data?.tokens?.access_token;
     const org = useOrg() as any;
     const queryClient = useQueryClient();
+    // Linking takes a right at the organization, which a course lead need not have.
+    const { rights } = useAdminStatus();
+    const mayLink = rights?.usergroups?.action_create === true;
+    const mayUnlink = rights?.usergroups?.action_delete === true;
 
     const removeUserGroupLink = async (usergroup_id: number) => {
         try {
@@ -256,7 +270,7 @@ function UserGroupsSection({ usergroups }: { usergroups: any[] }) {
                     queryKey: queryKeys.courseUsergroups.resources(course.courseStructure.course_uuid, org.id),
                 });
             } else {
-                toast.error(t('dashboard.courses.access.usergroups.toasts.link_error', { status: res.status, detail: res.data.detail }));
+                toast.error(t('dashboard.courses.access.usergroups.toasts.link_error', { status: res.status, detail: detailText(res.data?.detail) ?? res.HTTPmessage }));
             }
         } catch {
             toast.error(t('dashboard.courses.access.usergroups.toasts.unlink_error'));
@@ -280,10 +294,10 @@ function UserGroupsSection({ usergroups }: { usergroups: any[] }) {
                 <div className="flex items-center gap-3">
                     {hasGroups && (
                         <div className="text-sm text-gray-500 bg-gray-50 px-3 py-1.5 rounded-lg font-medium">
-                            {usergroups.length} {usergroups.length === 1 ? 'group' : 'groups'}
+                            {t('dashboard.courses.access.usergroups.count', { count: usergroups.length })}
                         </div>
                     )}
-                    <Modal
+                    {mayLink && <Modal
                         isDialogOpen={userGroupModal}
                         onOpenChange={() => setUserGroupModal(!userGroupModal)}
                         minHeight="no-min"
@@ -297,7 +311,7 @@ function UserGroupsSection({ usergroups }: { usergroups: any[] }) {
                                 <span>{t('dashboard.courses.access.usergroups.actions.link_to_usergroup')}</span>
                             </button>
                         }
-                    />
+                    />}
                 </div>
             </div>
 
@@ -310,15 +324,15 @@ function UserGroupsSection({ usergroups }: { usergroups: any[] }) {
                                 <th className="text-start text-xs font-semibold text-gray-500 uppercase tracking-wider px-6 py-3">
                                     {t('dashboard.courses.access.usergroups.table.name')}
                                 </th>
-                                <th className="text-end text-xs font-semibold text-gray-500 uppercase tracking-wider px-6 py-3">
+                                {mayUnlink && <th className="text-end text-xs font-semibold text-gray-500 uppercase tracking-wider px-6 py-3">
                                     {t('dashboard.courses.access.usergroups.table.actions')}
-                                </th>
+                                </th>}
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-gray-50">
                             {usergroups.map((usergroup: any) => (
                                 <tr
-                                    key={usergroup.invite_code_uuid}
+                                    key={usergroup.id}
                                     className="hover:bg-gray-50 transition-colors"
                                 >
                                     <td className="px-6 py-4">
@@ -338,7 +352,7 @@ function UserGroupsSection({ usergroups }: { usergroups: any[] }) {
                                             </div>
                                         </div>
                                     </td>
-                                    <td className="px-6 py-4 text-end">
+                                    {mayUnlink && <td className="px-6 py-4 text-end">
                                         <ConfirmationModal
                                             confirmationButtonText={t('dashboard.courses.access.usergroups.modals.unlink_button')}
                                             confirmationMessage={t('dashboard.courses.access.usergroups.modals.unlink_message')}
@@ -355,7 +369,7 @@ function UserGroupsSection({ usergroups }: { usergroups: any[] }) {
                                             functionToExecute={() => removeUserGroupLink(usergroup.id)}
                                             status="warning"
                                         />
-                                    </td>
+                                    </td>}
                                 </tr>
                             ))}
                         </tbody>

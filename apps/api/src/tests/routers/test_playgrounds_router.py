@@ -17,6 +17,7 @@ from src.routers.playgrounds.playgrounds import router as playgrounds_router
 from src.routers.playgrounds.playgrounds_generator import router as playgrounds_generator_router
 from src.routers.playgrounds.playgrounds_generator import (
     _get_course_context,
+    _get_search_scope,
     event_generator as playground_event_generator,
     get_org_ai_model as get_playground_org_ai_model,
 )
@@ -105,7 +106,7 @@ class TestPlaygroundsRouter:
 
     @pytest.mark.asyncio
     async def test_playground_generator_helpers_and_error_paths(
-        self, client, db, org, other_org, admin_user
+        self, client, db, org, other_org, admin_user, mock_request
     ):
         board = Playground(
             id=2,
@@ -199,8 +200,8 @@ class TestPlaygroundsRouter:
         db.add(course)
         await db.commit()
 
-        assert await _get_course_context(None, org.id, db, "Prompt") == (None, None)
-        assert await _get_course_context("missing-course", org.id, db, "Prompt") == (None, None)
+        assert await _get_search_scope(mock_request, None, org.id, admin_user, db) is None
+        assert await _get_search_scope(mock_request, "missing-course", org.id, admin_user, db) is None
         other_org_course = Course(
             id=11,
             name="Other",
@@ -215,27 +216,25 @@ class TestPlaygroundsRouter:
         )
         db.add(other_org_course)
         await db.commit()
-        assert await _get_course_context("course_other", org.id, db, "Prompt") == (None, None)
+        assert await _get_search_scope(mock_request, "course_other", org.id, admin_user, db) is None
+        scope = await _get_search_scope(mock_request, "course_test", org.id, admin_user, db)
+        assert scope == {
+            "org_id": org.id, "course_id": course.id, "activity_ids": set(), "withheld_activity_ids": set(),
+        }
 
         with patch(
             "src.services.ai.rag.query_service.query_course_rag",
             new_callable=AsyncMock,
             return_value={"context": "rag-context"},
         ):
-            assert await _get_course_context("course_test", org.id, db, "Prompt") == (
-                "rag-context",
-                course.id,
-            )
+            assert await _get_course_context(scope, db, "Prompt") == "rag-context"
 
         with patch(
             "src.services.ai.rag.query_service.query_course_rag",
             new_callable=AsyncMock,
             side_effect=RuntimeError("rag boom"),
         ):
-            assert await _get_course_context("course_test", org.id, db, "Prompt") == (
-                None,
-                course.id,
-            )
+            assert await _get_course_context(scope, db, "Prompt") is None
 
         with patch(
             "src.routers.playgrounds.playgrounds_generator.get_playground_session",
@@ -576,7 +575,7 @@ class TestPlaygroundsRouter:
             return_value={"playgrounds": {"action_update": True}},
         ), patch(
             "src.routers.playgrounds.playgrounds_generator._get_course_context",
-            return_value=(None, None),
+            return_value=None,
         ), patch(
             "src.routers.playgrounds.playgrounds_generator.create_playground_session",
             return_value=fake_session,
@@ -618,7 +617,7 @@ class TestPlaygroundsRouter:
             return_value={"playgrounds": {"action_update": True}},
         ), patch(
             "src.routers.playgrounds.playgrounds_generator._get_course_context",
-            return_value=(None, None),
+            return_value=None,
         ), patch(
             "src.routers.playgrounds.playgrounds_generator.generate_playground_stream",
             return_value=_single_chunk_stream(),

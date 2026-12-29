@@ -7,6 +7,7 @@ import { useTrail } from '@/hooks/queries/useTrail'
 import ActivityIndicators from '@components/Pages/Courses/ActivityIndicators'
 import CourseStart from '@components/Pages/Courses/CourseStart'
 import { useRouter } from 'next/navigation'
+import KursNichtLesbar from '@components/Objects/Courses/KursNichtLesbar'
 import GeneralWrapperStyled from '@components/Objects/StyledElements/Wrappers/GeneralWrapper'
 import {
   getCourseThumbnailMediaDirectory,
@@ -20,7 +21,7 @@ import CoursesActions from '@components/Objects/Courses/CourseActions/CoursesAct
 import CourseActionsMobile from '@components/Objects/Courses/CourseActions/CourseActionsMobile'
 import CourseAuthors from '@components/Objects/Courses/CourseAuthors/CourseAuthors'
 import { Breadcrumbs } from '@components/Objects/Breadcrumbs/Breadcrumbs'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson, usePersonDerAnsicht } from '@components/Contexts/LHSessionContext'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
 import { getActivityWithAuthHeader } from '@services/courses/activities'
@@ -46,10 +47,13 @@ const CourseClient = (props: any) => {
   const access_token = session?.data?.tokens?.access_token;
   const queryClient = useQueryClient()
 
+  // The form for course updates is on this page: what is typed there outlasts signing out.
+  const angemeldet = usePerson()
+  const person = usePersonDerAnsicht()
   const { data: clientCourseData, error: courseError, isLoading: courseLoading } = useQuery({
-    queryKey: queryKeys.courses.meta(courseuuid),
+    queryKey: queryKeys.courses.metaFor(courseuuid, person),
     queryFn: () => getCourseMetadata(courseuuid, {}, access_token, { slim: true }),
-    enabled: !!courseuuid && !serverError,
+    enabled: !!courseuuid && !serverError && person !== undefined && person === angemeldet,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
@@ -70,7 +74,9 @@ const CourseClient = (props: any) => {
   }, [courseId, courseUuidForTracking, track])
 
   // Fetch trail data — shared cache with useTrail hook used elsewhere
-  const { data: trailData } = useTrail(org?.id);
+  // The trail and all files belong to the course's own provider, which may not be the opened one.
+  const { data: trailData } = useTrail(course?.org_id ?? org?.id);
+  const kursOrgUuid = course?.org_uuid ?? org?.org_uuid
 
   // Must be before any early returns (React rules of hooks)
   useEffect(() => {
@@ -168,23 +174,7 @@ const CourseClient = (props: any) => {
 
   // Show error if course fetch failed
   if (!course && activeError) {
-    return (
-      <GeneralWrapperStyled>
-        <div className="flex flex-col items-center justify-center min-h-[50vh] text-center px-4">
-          <h2 className="text-xl font-semibold text-gray-700 mb-2">
-            {t('course.accessDenied', 'Unable to access this course')}
-          </h2>
-          <p className="text-gray-500 mb-4">
-            {activeError?.status === 403
-              ? t('course.noPermission', 'You do not have permission to view this course.')
-              : t('course.loadError', 'This course could not be found or there was an error loading it.')}
-          </p>
-          <Link href={getUriWithOrg(orgslug, '/courses')} className="text-blue-600 hover:underline">
-            {t('course.backToCourses', 'Back to Courses')}
-          </Link>
-        </div>
-      </GeneralWrapperStyled>
-    )
+    return <KursNichtLesbar fehler={activeError} orgslug={orgslug} pfad={`/course/${courseuuid}`} />
   }
 
   function getLearningTags(courseData: any) {
@@ -292,10 +282,10 @@ const CourseClient = (props: any) => {
   }
 
   const handleActivityMouseEnter = (activity: any) => {
-    if (!activity?.activity_uuid) return
+    if (!activity?.activity_uuid || person === undefined || person !== angemeldet) return
     const cleanUuid = activity.activity_uuid.replace('activity_', '')
     queryClient.prefetchQuery({
-      queryKey: queryKeys.activity.detail(cleanUuid),
+      queryKey: queryKeys.activity.detail(cleanUuid, person),
       queryFn: () => getActivityWithAuthHeader(cleanUuid, {}, access_token),
       staleTime: 60_000,
     })
@@ -321,7 +311,7 @@ const CourseClient = (props: any) => {
       },
       ...(course.thumbnail_image && {
         image: getCourseThumbnailMediaDirectory(
-          org?.org_uuid,
+          kursOrgUuid,
           course?.course_uuid,
           course?.thumbnail_image
         ),
@@ -400,7 +390,7 @@ const CourseClient = (props: any) => {
                         <div className="w-full h-full">
                           <video
                             src={getCourseThumbnailMediaDirectory(
-                              org?.org_uuid,
+                              kursOrgUuid,
                               course?.course_uuid,
                               course?.thumbnail_video
                             )}
@@ -419,7 +409,7 @@ const CourseClient = (props: any) => {
                       <div className="relative inset-0 ring-1 ring-inset ring-black/10 rounded-lg shadow-xl w-full h-[200px] md:h-[400px] bg-cover bg-center"
                         style={{
                           backgroundImage: `url(${getCourseThumbnailMediaDirectory(
-                            org?.org_uuid,
+                            kursOrgUuid,
                             course?.course_uuid,
                             course?.thumbnail_image
                           )})`,
@@ -428,7 +418,7 @@ const CourseClient = (props: any) => {
                         {/* Hidden img with fetchpriority="high" so the browser fetches this LCP image immediately */}
                         { }
                         <img
-                          src={getCourseThumbnailMediaDirectory(org?.org_uuid, course?.course_uuid, course?.thumbnail_image)}
+                          src={getCourseThumbnailMediaDirectory(kursOrgUuid, course?.course_uuid, course?.thumbnail_image)}
                           alt=""
                           aria-hidden="true"
                           fetchPriority="high"

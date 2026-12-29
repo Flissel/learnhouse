@@ -9,7 +9,7 @@ import { Label } from "@components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@components/ui/select"
 import { Button } from "@components/ui/button"
 import { useOrg } from '@components/Contexts/OrgContext'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import { updateOrgLanding, uploadLandingContent } from '@services/organizations/orgs'
 import { getOrgLandingMediaDirectory } from '@services/media/media'
 import { getOrgCourses } from '@services/courses/courses'
@@ -1546,8 +1546,9 @@ const FeaturedCoursesEditor: React.FC<{
   const session = useLHSession() as any
   const access_token = session?.data?.tokens?.access_token
 
+  const person = usePerson()
   const { data: courses } = useQuery({
-    queryKey: org?.slug ? queryKeys.courses.list(org.slug) : ['courses-disabled'],
+    queryKey: org?.slug ? queryKeys.courses.listFor(org.slug, person) : ['courses-disabled'],
     queryFn: () => getOrgCourses(org.slug, null, access_token),
     enabled: !!(org?.slug && access_token),
     staleTime: 5 * 60_000,

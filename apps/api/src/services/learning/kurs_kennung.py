@@ -27,3 +27,11 @@ def _stable_uuid(value: str, prefix: str) -> str:
 
 def _course_id(course: Course) -> str:
     return _stable_uuid(course.course_uuid, _COURSE_PREFIX)
+
+
+def kennung_oder_nichts(course_uuid: str) -> str | None:
+    """The same, or None for a course that is not a Learning course (no stable uuid)."""
+    try:
+        return _stable_uuid(course_uuid, _COURSE_PREFIX)
+    except HTTPException:
+        return None

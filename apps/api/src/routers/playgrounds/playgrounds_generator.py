@@ -14,7 +14,9 @@ from src.db.users import PublicUser, AnonymousUser, APITokenUser
 from src.security.auth import get_current_user, resolve_acting_user_id
 from src.security.features_utils.usage import reserve_ai_credit
 from src.security.features_utils.dependencies import require_playgrounds_feature
+from src.security.rbac import AccessAction, check_resource_access
 from src.services.ai.llm import model_for_tier
+from src.services.courses.activities.activities import readable_and_withheld_activity_ids
 from src.services.playgrounds.playgrounds_generator import (
     get_playground_session,
     create_playground_session,
@@ -46,34 +48,48 @@ async def get_org_ai_model(org_id: int, db_session: AsyncSession) -> str:
     return model_for_tier("fast")  # interactive widgets: fast + concise (gemini-3.1-flash-lite)
 
 
-async def _get_course_context(
+async def _get_search_scope(
+    request: Request,
     course_uuid: Optional[str],
     org_id: int,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
     db_session: AsyncSession,
-    prompt: str,
-) -> tuple[Optional[str], Optional[int]]:
-    """Return (course_context_str, course_id) or (None, None) if no course."""
+) -> Optional[dict]:
+    """What the caller may search in the course, as arguments of ``query_course_rag``; None without a course of the org.
+
+    Raises 403 if the caller may not read the course. Call it before any credit is reserved.
+    """
     if not course_uuid:
-        return None, None
+        return None
 
     course = (await db_session.execute(
         select(Course).where(Course.course_uuid == course_uuid)
     )).scalars().first()
     if not course or course.org_id != org_id:
-        return None, None
+        return None
+
+    await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    readable, withheld = await readable_and_withheld_activity_ids(request, course, current_user, db_session)
+    return {
+        "org_id": org_id,
+        "course_id": course.id,
+        "activity_ids": readable,
+        "withheld_activity_ids": withheld,
+    }
+
+
+async def _get_course_context(scope: Optional[dict], db_session: AsyncSession, prompt: str) -> Optional[str]:
+    """Search the course within the scope; None without a scope or a result."""
+    if scope is None:
+        return None
 
     try:
         from src.services.ai.rag.query_service import query_course_rag
-        rag_result = await query_course_rag(
-            question=prompt,
-            org_id=org_id,
-            db_session=db_session,
-            course_id=course.id,
-        )
-        return rag_result.get("context") or None, course.id
+        rag_result = await query_course_rag(question=prompt, db_session=db_session, **scope)
+        return rag_result.get("context") or None
     except Exception as e:
         logging.warning("Failed to fetch RAG context for playground: %s", e)
-        return None, course.id
+        return None
 
 
 @router.post(
@@ -123,6 +139,10 @@ async def start_playground_session(
     if not can_edit:
         raise HTTPException(status_code=403, detail="Insufficient permissions to generate content")
 
+    search_scope = await _get_search_scope(
+        request, session_request.context.course_uuid, org.id, current_user, db_session
+    )
+
     # F-9: per-user + per-org rate limit before any compute / credit spend.
     from src.services.security.rate_limiting import enforce_ai_rate_limit
     enforce_ai_rate_limit(generate_acting_user_id, org.id)
@@ -131,12 +151,7 @@ async def start_playground_session(
     ai_model = await get_org_ai_model(org.id, db_session)
 
     # Fetch RAG context if course linked
-    course_context, _ = await _get_course_context(
-        session_request.context.course_uuid,
-        org.id,
-        db_session,
-        session_request.prompt,
-    )
+    course_context = await _get_course_context(search_scope, db_session, session_request.prompt)
 
     session = create_playground_session(
         playground_uuid=session_request.playground_uuid,
@@ -223,6 +238,10 @@ async def iterate_playground_session(
     if not can_edit:
         raise HTTPException(status_code=403, detail="Insufficient permissions")
 
+    search_scope = await _get_search_scope(
+        request, session.context.course_uuid, org.id, current_user, db_session
+    )
+
     # F-9: per-user + per-org rate limit before any compute / credit spend.
     from src.services.security.rate_limiting import enforce_ai_rate_limit
     enforce_ai_rate_limit(iterate_acting_user_id, org.id)
@@ -231,12 +250,7 @@ async def iterate_playground_session(
     ai_model = await get_org_ai_model(org.id, db_session)
 
     # Fetch RAG context if course linked
-    course_context, _ = await _get_course_context(
-        session.context.course_uuid,
-        org.id,
-        db_session,
-        message_request.message,
-    )
+    course_context = await _get_course_context(search_scope, db_session, message_request.message)
 
     html_to_iterate = message_request.current_html or session.current_html
 

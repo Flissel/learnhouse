@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable, Collection
 from datetime import datetime
 import logging
 from typing import Literal
@@ -17,12 +18,15 @@ from src.security.rbac.rbac import (
 )
 from src.security.org_auth import require_org_role_permission, require_org_membership
 from src.security.rbac.config import get_resource_config
+from src.db.courses.courses import Course
 from src.db.usergroup_resources import UserGroupResource
 from src.db.usergroup_user import UserGroupUser
 from src.db.user_organizations import UserOrganization
 from src.db.organizations import Organization
 from src.db.usergroups import UserGroup, UserGroupCreate, UserGroupRead, UserGroupUpdate
 from src.db.users import AnonymousUser, APITokenUser, InternalUser, PublicUser, User, UserRead
+from src.services.learning.sichtbarkeit import SICHT_BESTIMMTE, sicht_setzen
+from src.services.roles.grants import require_creator_may
 from src.services.webhooks.dispatch import dispatch_webhooks
 from src.services.security.rate_limiting import enforce_batch_size_limit
 
@@ -114,7 +118,13 @@ async def create_usergroup(
     db_session: AsyncSession,
     current_user: PublicUser | AnonymousUser | APITokenUser,
     usergroup_create: UserGroupCreate,
+    resource_uuids: Collection[str] = (),
+    before_writing: Callable[[], Awaitable[None]] | None = None,
 ) -> UserGroupRead:
+    """``resource_uuids``: linked to the new group in the same commit, as by ``add_resources_to_usergroup``.
+
+    ``before_writing`` runs after every check, the quota's network call included: the place to take a
+    lock and to write what belongs into that commit."""
 
     from src.security.auth import resolve_acting_user_id
 
@@ -145,6 +155,7 @@ async def create_usergroup(
         current_user=current_user,
         action="create",
         db_session=db_session,
+        org_id=usergroup_create.org_id,
     )
 
     # Check if Organization exists
@@ -161,6 +172,9 @@ async def create_usergroup(
     # keyed "courses", so the usergroups cap was never actually enforced.)
     await check_limits_with_usage("usergroups", org.id, db_session)
 
+    if before_writing is not None:
+        await before_writing()
+
     # Complete the object
     usergroup.usergroup_uuid = f"usergroup_{uuid4()}"
     usergroup.creation_date = str(datetime.now())
@@ -168,6 +182,10 @@ async def create_usergroup(
 
     # Save the object
     db_session.add(usergroup)
+    if resource_uuids:
+        enforce_batch_size_limit(len(resource_uuids), "resources")
+        await db_session.flush()
+        await _link_resources(db_session, current_user, usergroup, resource_uuids)
     await db_session.commit()
     await db_session.refresh(usergroup)
 
@@ -182,6 +200,8 @@ async def create_usergroup(
             "name": usergroup.name,
         },
     )
+    if resource_uuids:
+        await _dispatch_resources_added(usergroup, resource_uuids)
 
     usergroup = UserGroupRead.model_validate(usergroup)
 
@@ -616,6 +636,68 @@ async def remove_users_from_usergroup(
     return "Users removed from UserGroup successfully"
 
 
+async def _link_resources(
+    db_session: AsyncSession,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    usergroup: UserGroup,
+    resource_uuids: Collection[str],
+) -> None:
+    """Link resources of the group's organization to it; the caller commits.
+
+    Giving a group access to a course restricts the course to its groups, also if the group was
+    linked before (a learning group is, without restricting anything)."""
+    from src.security.auth import resolve_acting_user_id
+
+    # Always in the same order: each course's visibility stays locked until the commit.
+    for resource_uuid in sorted(resource_uuids):
+        # Check if a link between UserGroup and Resource already exists
+        statement = select(UserGroupResource).where(
+            UserGroupResource.usergroup_id == usergroup.id,
+            UserGroupResource.resource_uuid == resource_uuid,
+        )
+        usergroup_resource = (await db_session.execute(statement)).scalars().first()
+
+        if not usergroup_resource:
+            # Validate that resource exists and belongs to this organization
+            await _validate_resource_exists_and_belongs_to_org(
+                resource_uuid, usergroup.org_id, db_session
+            )
+
+        course_id = (await db_session.execute(
+            select(Course.id).where(Course.course_uuid == resource_uuid, Course.org_id == usergroup.org_id)
+        )).scalars().first()
+        if course_id is not None:
+            await sicht_setzen(
+                db_session, course_id, SICHT_BESTIMMTE, resolve_acting_user_id(current_user) or None
+            )
+
+        if usergroup_resource:
+            logging.error(f"Resource {resource_uuid} already exists in UserGroup")
+            continue
+
+        usergroup_obj = UserGroupResource(
+            usergroup_id=usergroup.id,
+            resource_uuid=resource_uuid,
+            org_id=usergroup.org_id,
+            creation_date=str(datetime.now()),
+            update_date=str(datetime.now()),
+        )
+
+        db_session.add(usergroup_obj)
+
+
+async def _dispatch_resources_added(usergroup: UserGroup, resource_uuids: Collection[str]) -> None:
+    await dispatch_webhooks(
+        event_name="usergroup_resources_added",
+        org_id=usergroup.org_id,
+        data={
+            "usergroup_id": usergroup.id,
+            "usergroup_uuid": usergroup.usergroup_uuid,
+            "resource_uuids": list(resource_uuids),
+        },
+    )
+
+
 async def add_resources_to_usergroup(
     request: Request,
     db_session: AsyncSession,
@@ -647,44 +729,11 @@ async def add_resources_to_usergroup(
 
     enforce_batch_size_limit(len(resources_uuids_array), "resources")
 
-    for resource_uuid in resources_uuids_array:
-        # Check if a link between UserGroup and Resource already exists
-        statement = select(UserGroupResource).where(
-            UserGroupResource.usergroup_id == usergroup_id,
-            UserGroupResource.resource_uuid == resource_uuid,
-        )
-        usergroup_resource = (await db_session.execute(statement)).scalars().first()
-
-        if usergroup_resource:
-            logging.error(f"Resource {resource_uuid} already exists in UserGroup")
-            continue
-
-        # Validate that resource exists and belongs to this organization
-        await _validate_resource_exists_and_belongs_to_org(
-            resource_uuid, usergroup.org_id, db_session
-        )
-
-        usergroup_obj = UserGroupResource(
-            usergroup_id=usergroup_id,
-            resource_uuid=resource_uuid,
-            org_id=usergroup.org_id,
-            creation_date=str(datetime.now()),
-            update_date=str(datetime.now()),
-        )
-
-        db_session.add(usergroup_obj)
+    await _link_resources(db_session, current_user, usergroup, resources_uuids_array)
 
     await db_session.commit()
 
-    await dispatch_webhooks(
-        event_name="usergroup_resources_added",
-        org_id=usergroup.org_id,
-        data={
-            "usergroup_id": usergroup_id,
-            "usergroup_uuid": usergroup.usergroup_uuid,
-            "resource_uuids": resources_uuids_array,
-        },
-    )
+    await _dispatch_resources_added(usergroup, resources_uuids_array)
 
     return "Resources added to UserGroup successfully"
 
@@ -768,6 +817,8 @@ async def rbac_check(
             usergroup_uuid,
             db_session,
         )
+        if action != "read":
+            await require_creator_may(db_session, current_user, "usergroups", _ACTION_PERMISSION_MAP[action])
     else:
         await authorization_verify_if_user_is_anon(current_user.id)
 

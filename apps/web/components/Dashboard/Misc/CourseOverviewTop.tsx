@@ -5,17 +5,20 @@ import SaveState from './SaveState'
 import { CourseOverviewParams } from 'app/orgs/[orgslug]/dash/courses/course/[courseuuid]/[subpage]/page'
 import { getUriWithOrg } from '@services/config/config'
 import { useOrg } from '@components/Contexts/OrgContext'
+import { useDashboardOffen } from '@components/Contexts/KursAnbieter'
+import { useCourseRights } from '@components/Hooks/useCourseRights'
 import { getCourseThumbnailMediaDirectory } from '@services/media/media'
 import Link from 'next/link'
 import Image from 'next/image'
 import EmptyThumbnailImage from '../../../public/empty_thumbnail.png'
 import { BookCopy, BrainCircuit, Eye, Globe, GlobeLock, Loader2, Check } from 'lucide-react'
+import { GearSix } from '@phosphor-icons/react'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@components/ui/tooltip'
 import { useTranslation } from 'react-i18next'
 import { updateCourse } from '@services/courses/courses'
 import { getAPIUrl } from '@services/config/config'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
-import { revalidateTags } from '@services/utils/ts/requests'
+import { detailText, revalidateTags } from '@services/utils/ts/requests'
 import { useQueryClient } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
 import toast from 'react-hot-toast'
@@ -32,6 +35,8 @@ export function CourseOverviewTop({
   const course = useCourse() as any
   const dispatchCourse = useCourseDispatch() as any
   const org = useOrg() as any
+  const dashboardOffen = useDashboardOffen()
+  const { hasRole } = useCourseRights(`course_${params.courseuuid}`)
   const session = useLHSession() as any
   const queryClient = useQueryClient()
   const [isPublishing, setIsPublishing] = useState(false)
@@ -60,8 +65,8 @@ export function CourseOverviewTop({
       })
 
       if (!response.ok) {
-        const error = await response.json().catch(() => ({ detail: 'Unknown error' }))
-        throw new Error(error.detail || `HTTP ${response.status}`)
+        const error = await response.json().catch(() => null)
+        throw new Error(detailText(error?.detail) ?? `HTTP ${response.status}`)
       }
 
       const data = await response.json()
@@ -147,7 +152,9 @@ export function CourseOverviewTop({
     <>
       <div className="pt-6 pb-4">
         <Breadcrumbs items={[
-          { label: t('courses.courses'), href: '/dash/courses', icon: <BookCopy size={14} /> },
+          dashboardOffen
+            ? { label: t('courses.courses'), href: '/dash/courses', icon: <BookCopy size={14} /> }
+            : { label: 'Verwaltung', href: '/verwaltung', icon: <GearSix size={14} /> },
           { label: courseStructure.name }
         ]} />
       </div>
@@ -224,7 +231,8 @@ export function CourseOverviewTop({
               </span>
             )}
           </button>
-          {isAIEnabled && (
+          {/* The API builds the index for admins and maintainers of the organization only, not for a course lead. */}
+          {isAIEnabled && hasRole('is_admin') && (
             <>
               <div className="w-px self-stretch bg-neutral-200/80" />
               <TooltipProvider delayDuration={200}>

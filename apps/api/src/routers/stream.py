@@ -25,6 +25,7 @@ from src.db.users import AnonymousUser, PublicUser, APITokenUser
 from src.core.events.database import get_db_session
 from src.security.auth import get_current_user
 from src.security.rbac.resource_access import ResourceAccessChecker, AccessAction, AccessContext
+from src.services.courses.datei_zugriff import CACHE_OEFFENTLICH, CACHE_PRIVAT, verlange_kursdatei_zugriff
 from src.services.courses.transfer.storage_utils import (
     is_s3_enabled,
     generate_presigned_get_url,
@@ -114,14 +115,16 @@ async def _verify_course_activity_access(
     activity_uuid: str,
     current_user: PublicUser | AnonymousUser | APITokenUser,
     db_session: AsyncSession,
-) -> None:
+) -> str:
     """
-    Verify user has read access to the course/activity.
+    Verify user has read access to the course/activity. Returns the Cache-Control value for the media.
 
     SECURITY: This ensures that:
     - Anonymous users can only access public+published courses
-    - Authenticated users can access courses they have permission to view
+    - Authenticated users can access courses they have permission to view, and only while they
+      belong to the org (unless the course is public or open to all)
     - Activity must belong to the specified course
+    - Media of a lesson locked for the user stay locked too, and those of a draft
     """
     # Verify activity exists and belongs to the course
     activity_stmt = select(Activity).where(Activity.activity_uuid == activity_uuid)
@@ -137,12 +140,7 @@ async def _verify_course_activity_access(
     if not course or course.course_uuid != course_uuid:
         raise HTTPException(status_code=404, detail="Course not found or activity doesn't belong to course")
 
-    # RBAC check - verify user can read this course
-    checker = ResourceAccessChecker(request, db_session, current_user)
-    decision = await checker.check_access(course_uuid, AccessAction.READ, AccessContext.PUBLIC_VIEW)
-
-    if not decision.allowed:
-        raise HTTPException(status_code=403, detail=decision.reason)
+    return await verlange_kursdatei_zugriff(request, db_session, current_user, course, activity)
 
 
 async def _verify_podcast_episode_access(
@@ -151,9 +149,9 @@ async def _verify_podcast_episode_access(
     episode_uuid: str,
     current_user: PublicUser | AnonymousUser | APITokenUser,
     db_session: AsyncSession,
-) -> None:
+) -> str:
     """
-    Verify user has read access to the podcast/episode.
+    Verify user has read access to the podcast/episode. Returns the Cache-Control value for the audio.
 
     SECURITY: This ensures that:
     - Anonymous users can only access public+published podcasts
@@ -179,6 +177,7 @@ async def _verify_podcast_episode_access(
 
     if not decision.allowed:
         raise HTTPException(status_code=403, detail=decision.reason)
+    return CACHE_OEFFENTLICH if podcast.public and podcast.published else CACHE_PRIVAT
 
 
 @router.get(
@@ -188,6 +187,7 @@ async def _verify_podcast_episode_access(
     responses={
         200: {"description": "Full video streamed successfully"},
         206: {"description": "Partial video content returned for a Range request"},
+        401: {"description": "Authentication required; the course is not public"},
         403: {"description": "User is not permitted to read this course"},
         404: {"description": "Activity, course, or video file not found"},
     },
@@ -213,7 +213,7 @@ async def stream_activity_video(
     SECURITY: Validates user has read access to the course via RBAC.
     """
     # SECURITY: Verify user has access to this course/activity
-    await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
+    cache = await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
 
     # Construct and validate the file path
     file_path = validate_video_path(
@@ -262,7 +262,7 @@ async def stream_activity_video(
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": mime_type,
-        "Cache-Control": "public, max-age=86400",  # Cache for 24 hours
+        "Cache-Control": cache,  # Cache for 24 hours
         "X-Content-Type-Options": "nosniff",
     }
 
@@ -302,6 +302,7 @@ async def stream_activity_video(
     responses={
         200: {"description": "Playlist or segment returned"},
         302: {"description": "Redirect to a presigned segment URL (S3/R2 mode)"},
+        401: {"description": "Authentication required; the course is not public"},
         403: {"description": "User is not permitted to read this course"},
         404: {"description": "Activity, course, or HLS asset not found"},
     },
@@ -321,7 +322,7 @@ async def stream_activity_hls(
 
     SECURITY: RBAC runs before any content is read or any URL is signed.
     """
-    await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
+    cache = await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
 
     rel = _safe_hls_relpath(hls_path)
     if rel is None:
@@ -379,7 +380,7 @@ async def stream_activity_hls(
         content=raw,
         media_type=_HLS_MIME.get(ext, "application/octet-stream"),
         headers={
-            "Cache-Control": "public, max-age=86400",
+            "Cache-Control": cache,
             "X-Content-Type-Options": "nosniff",
         },
     )
@@ -396,6 +397,7 @@ async def stream_activity_hls(
     responses={
         200: {"description": "Playlist or segment returned"},
         302: {"description": "Redirect to a presigned segment URL (S3/R2 mode)"},
+        401: {"description": "Authentication required; the course is not public"},
         403: {"description": "User is not permitted to read this course"},
         404: {"description": "Activity, course, block, or HLS asset not found"},
     },
@@ -411,7 +413,7 @@ async def stream_block_hls(
     db_session: AsyncSession = Depends(get_db_session),
 ):
     """Serve a video block's HLS assets. RBAC runs before any content/URL signing."""
-    await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
+    cache = await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
 
     rel = _safe_hls_relpath(hls_path)
     if rel is None:
@@ -462,7 +464,7 @@ async def stream_block_hls(
     return Response(
         content=raw,
         media_type=_HLS_MIME.get(ext, "application/octet-stream"),
-        headers={"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"},
+        headers={"Cache-Control": cache, "X-Content-Type-Options": "nosniff"},
     )
 
 
@@ -481,6 +483,7 @@ _CAPTION_LANG_RE = re.compile(r"^[A-Za-z0-9-]{2,20}$")
     ),
     responses={
         200: {"description": "WebVTT track returned"},
+        401: {"description": "Authentication required; the course is not public"},
         403: {"description": "User is not permitted to read this course"},
         404: {"description": "Caption track not found"},
     },
@@ -522,6 +525,7 @@ async def stream_activity_captions(
     responses={
         200: {"description": "Full audio streamed successfully"},
         206: {"description": "Partial audio content returned for a Range request"},
+        401: {"description": "Authentication required; the course is not public"},
         403: {"description": "User is not permitted to read this course"},
         404: {"description": "Activity, course, or audio file not found"},
     },
@@ -542,7 +546,7 @@ async def stream_block_audio(
     SECURITY: Validates user has read access to the course via RBAC.
     """
     # SECURITY: Verify user has access to this course/activity
-    await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
+    cache = await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
 
     # Construct and validate the file path
     file_path = validate_video_path(
@@ -594,7 +598,7 @@ async def stream_block_audio(
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": mime_type,
-        "Cache-Control": "public, max-age=86400",
+        "Cache-Control": cache,
         "X-Content-Type-Options": "nosniff",
     }
 
@@ -625,6 +629,7 @@ async def stream_block_audio(
     description="Returns metadata for an audio block file without the body. Used by audio players to probe file size and MIME type before playback.",
     responses={
         200: {"description": "Audio metadata returned via response headers"},
+        401: {"description": "Authentication required; the course is not public"},
         403: {"description": "User is not permitted to read this course"},
         404: {"description": "Activity, course, or audio file not found"},
     },
@@ -644,7 +649,7 @@ async def head_block_audio(
 
     SECURITY: Validates user has read access to the course via RBAC.
     """
-    await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
+    cache = await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
 
     file_path = validate_video_path(
         CONTENT_DIR,
@@ -675,7 +680,7 @@ async def head_block_audio(
             "Accept-Ranges": "bytes",
             "Content-Length": str(file_size),
             "Content-Type": mime_type,
-            "Cache-Control": "public, max-age=86400",
+            "Cache-Control": cache,
         },
     )
 
@@ -687,6 +692,7 @@ async def head_block_audio(
     responses={
         200: {"description": "Full video streamed successfully"},
         206: {"description": "Partial video content returned for a Range request"},
+        401: {"description": "Authentication required; the course is not public"},
         403: {"description": "User is not permitted to read this course"},
         404: {"description": "Activity, course, or video file not found"},
     },
@@ -713,7 +719,7 @@ async def stream_block_video(
     SECURITY: Validates user has read access to the course via RBAC.
     """
     # SECURITY: Verify user has access to this course/activity
-    await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
+    cache = await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
 
     # Construct and validate the file path
     file_path = validate_video_path(
@@ -765,7 +771,7 @@ async def stream_block_video(
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": mime_type,
-        "Cache-Control": "public, max-age=86400",  # Cache for 24 hours
+        "Cache-Control": cache,  # Cache for 24 hours
         "X-Content-Type-Options": "nosniff",
     }
 
@@ -798,6 +804,7 @@ async def stream_block_video(
     description="Returns metadata for an activity video without the body. Used by video players to probe file size and Range support before playback.",
     responses={
         200: {"description": "Video metadata returned via response headers"},
+        401: {"description": "Authentication required; the course is not public"},
         403: {"description": "User is not permitted to read this course"},
         404: {"description": "Activity, course, or video file not found"},
     },
@@ -820,7 +827,7 @@ async def head_activity_video(
     SECURITY: Validates user has read access to the course via RBAC.
     """
     # SECURITY: Verify user has access to this course/activity
-    await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
+    cache = await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
 
     file_path = validate_video_path(
         CONTENT_DIR,
@@ -848,7 +855,7 @@ async def head_activity_video(
             "Accept-Ranges": "bytes",
             "Content-Length": str(file_size),
             "Content-Type": mime_type,
-            "Cache-Control": "public, max-age=86400",
+            "Cache-Control": cache,
         },
     )
 
@@ -859,6 +866,7 @@ async def head_activity_video(
     description="Returns metadata for a video block file without the body. Used by video players to probe file size and Range support before playback.",
     responses={
         200: {"description": "Video metadata returned via response headers"},
+        401: {"description": "Authentication required; the course is not public"},
         403: {"description": "User is not permitted to read this course"},
         404: {"description": "Activity, course, or video file not found"},
     },
@@ -882,7 +890,7 @@ async def head_block_video(
     SECURITY: Validates user has read access to the course via RBAC.
     """
     # SECURITY: Verify user has access to this course/activity
-    await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
+    cache = await _verify_course_activity_access(request, course_uuid, activity_uuid, current_user, db_session)
 
     file_path = validate_video_path(
         CONTENT_DIR,
@@ -913,7 +921,7 @@ async def head_block_video(
             "Accept-Ranges": "bytes",
             "Content-Length": str(file_size),
             "Content-Type": mime_type,
-            "Cache-Control": "public, max-age=86400",
+            "Cache-Control": cache,
         },
     )
 
@@ -950,7 +958,7 @@ async def stream_podcast_audio(
     SECURITY: Validates user has read access to the podcast via RBAC.
     """
     # SECURITY: Verify user has access to this podcast/episode
-    await _verify_podcast_episode_access(request, podcast_uuid, episode_uuid, current_user, db_session)
+    cache = await _verify_podcast_episode_access(request, podcast_uuid, episode_uuid, current_user, db_session)
 
     # Construct and validate the file path
     file_path = validate_video_path(
@@ -999,7 +1007,7 @@ async def stream_podcast_audio(
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": mime_type,
-        "Cache-Control": "public, max-age=86400",  # Cache for 24 hours
+        "Cache-Control": cache,  # Cache for 24 hours
         "X-Content-Type-Options": "nosniff",
     }
 
@@ -1054,7 +1062,7 @@ async def head_podcast_audio(
     SECURITY: Validates user has read access to the podcast via RBAC.
     """
     # SECURITY: Verify user has access to this podcast/episode
-    await _verify_podcast_episode_access(request, podcast_uuid, episode_uuid, current_user, db_session)
+    cache = await _verify_podcast_episode_access(request, podcast_uuid, episode_uuid, current_user, db_session)
 
     file_path = validate_video_path(
         CONTENT_DIR,
@@ -1082,6 +1090,6 @@ async def head_podcast_audio(
             "Accept-Ranges": "bytes",
             "Content-Length": str(file_size),
             "Content-Type": mime_type,
-            "Cache-Control": "public, max-age=86400",
+            "Cache-Control": cache,
         },
     )

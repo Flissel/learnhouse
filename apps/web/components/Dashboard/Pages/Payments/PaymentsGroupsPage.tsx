@@ -1,7 +1,7 @@
 'use client';
 import React, { useState } from 'react';
 import { useOrg } from '@components/Contexts/OrgContext';
-import { useLHSession } from '@components/Contexts/LHSessionContext';
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/query/keys';
 import {
@@ -49,8 +49,9 @@ function GroupResourcePanel({ group, orgId, token }: { group: any; orgId: number
     staleTime: 60_000,
   });
 
+  const person = usePerson();
   const { data: coursesData } = useQuery({
-    queryKey: queryKeys.courses.list(org?.slug ?? ''),
+    queryKey: queryKeys.courses.mitEntwuerfen(org?.slug ?? '', 100, person),
     queryFn: () => getOrgCourses(org.slug, null, token, true),
     enabled: !!(org?.slug && token),
     staleTime: 60_000,

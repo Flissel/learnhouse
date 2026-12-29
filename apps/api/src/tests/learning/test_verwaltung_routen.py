@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 import src.routers.learning as learning_router_module
 # Imported at collection, like the other learning routers: a later reload of the database
 # module (tests/core/test_events_database.py) must not leave the routes another get_db_session.
+import src.routers.learning.kursverwaltung as kurs_routen
 import src.routers.learning.service as service_routen
 import src.routers.learning.verwaltung as verwaltung_routen
 from src.core.events.database import get_db_session
@@ -92,7 +93,10 @@ async def _client(db, wer: _Wer):
             raise HTTPException(status_code=401, detail="Authentication required")
         return wer.user
 
-    for abhaengigkeit in {get_db_session, service_routen.get_db_session, verwaltung_routen.get_db_session}:
+    # one test of the database module reloads it, so the routers may hold different functions
+    for abhaengigkeit in {
+        get_db_session, kurs_routen.get_db_session, service_routen.get_db_session, verwaltung_routen.get_db_session
+    }:
         app.dependency_overrides[abhaengigkeit] = override_db_session
     app.dependency_overrides[get_authenticated_user] = angemeldet
     transport = ASGITransport(app=app, client=("172.18.0.4", 43123))
@@ -143,6 +147,8 @@ async def test_routen_fehlen_ohne_lernmodus(db, monkeypatch) -> None:
         "/learning/verwaltung/links/{link_id}", "/learning/verwaltung/gruppen",
         "/learning/verwaltung/gruppen/{gruppe_id}/schliessen", "/learning/verwaltung/personen",
         "/learning/verwaltung/personen/{user_id}", "/learning/einladung/{token}",
+        "/learning/verwaltung/kurse", "/learning/verwaltung/kurse/{course_uuid}/sichtbarkeit",
+        "/learning/verwaltung/kurse/{course_uuid}/leitung/{user_id}",
         "/learning/einladung/{token}/konto", "/learning/einladung/{token}/annehmen",
         "/learning/anbieter", "/learning/personen/{actor_id}/kurse", "/learning/gruppen/{gruppe_id}/personen/{actor_id}",
     ):
@@ -154,7 +160,8 @@ async def test_routen_fehlen_ohne_lernmodus(db, monkeypatch) -> None:
         monkeypatch.delenv("LEARNHOUSE_LOCAL_LEARNING_MODE")
         weg = await client.get("/api/v1/learning/einladung/irgendwas")
         auch_weg = await client.get("/api/v1/learning/verwaltung/kursuebersicht")
-    assert weg.status_code == auch_weg.status_code == 404
+        kurse_weg = await client.get("/api/v1/learning/verwaltung/kurse", params={"org_id": 1})
+    assert weg.status_code == auch_weg.status_code == kurse_weg.status_code == 404
 
 
 async def test_kursuebersicht_zeigt_kurse_und_rollen(db, org, leute, kurs_a, kurs_intern, kurs_b, lernmodus) -> None:
@@ -170,12 +177,31 @@ async def test_kursuebersicht_zeigt_kurse_und_rollen(db, org, leute, kurs_a, kur
     assert uebersicht.status_code == 200
     assert uebersicht.json() == {
         "kurse": [{"course_id": _course_id(kurs_a), "course_uuid": kurs_a.course_uuid, "titel": "Kurs A",
-                   "gruppen": [], "org_id": org.id}],
-        "rollen": [{"org_id": org.id, "org_name": "Test Org", "rolle": "teilnehmend"}],
+                   "beschreibung": "", "bild": None, "org_id": org.id, "org_uuid": org.org_uuid,
+                   "sichtbarkeit": None, "leitet": False, "besucht_am": None, "zuletzt": None,
+                   "hat_uebungen": False, "gruppen": []}],
+        "rollen": [{"org_id": org.id, "org_name": "Test Org", "slug": "test-org", "demo": False, "rolle": "teilnehmend",
+                    "darf_verwalten": False}],
         "verwaltbare_kurse": [],
+        "darf_verwalten": False,
     }
-    # Root sees every provider as root.
+    # Root sees every provider as root, with the address each is found at.
+    assert [r["slug"] for r in root.json()["rollen"]] == ["test-org", "other-org"]
     assert {(r["org_id"], r["rolle"]) for r in root.json()["rollen"]} == {(1, "root"), (2, "root")}
+
+
+async def test_kursuebersicht_nennt_die_demo(db, org2, leute, kurs_a, lernmodus) -> None:
+    """Its courses are never open to all, so nobody should be offered that there."""
+    org2.is_demo = True
+    await db.commit()
+    wer = _Wer()
+    async with _client(db, wer) as client:
+        demos = {}
+        for name in ("root", "leiter_b"):
+            wer.user = leute[name]
+            rollen = (await client.get("/api/v1/learning/verwaltung/kursuebersicht")).json()["rollen"]
+            demos[name] = [r["org_id"] for r in rollen if r["demo"]]
+    assert demos == {"root": [2], "leiter_b": [2]}
 
 
 async def test_kursuebersicht_nennt_verwaltbare_kurse(
@@ -432,7 +458,8 @@ async def test_personenliste_ohne_email(db, org, leute, lernmodus) -> None:
     assert "@" not in liste.text and "email" not in liste.text
     personen = {p["user_id"]: p for p in liste.json()}
     assert set(personen) == {22, 23, 24, 25}
-    assert personen[25] == {"user_id": 25, "anzeigename": "person-a Test", "rolle": "teilnehmend", "gruppen": []}
+    assert personen[25] == {"user_id": 25, "anzeigename": "person-a Test", "rolle": "teilnehmend", "gruppen": [],
+                            "leitet": [], "besucht": []}
     assert personen[22]["rolle"] == "admin" and personen[24]["rolle"] == "kursleiter"
     assert teilnehmend.status_code == 403 and teilnehmend.json() == {"detail": NICHT_ERLAUBT}
     assert root_weg.status_code == 403 and root_weg.json() == {"detail": ROOT_BLEIBT}

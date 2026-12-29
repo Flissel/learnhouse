@@ -124,8 +124,9 @@ function EmbedActivityClient({ activityId, courseuuid, orgslug, bgcolor }: Embed
   const showLearnHouseLogo = searchParams.get('showlearnhouselogo') !== 'false'
   const textColor = searchParams.get('textcolor')
 
-  const { data: activity, isLoading: activityLoading } = useActivity(activityId)
-  const { data: course, isLoading: courseLoading } = useCourseMeta(courseuuid)
+  // Pending, not loading: nothing is asked for before the session is known.
+  const { data: activity, isPending: activityLoading } = useActivity(activityId)
+  const { data: course, isPending: courseLoading } = useCourseMeta(courseuuid)
 
   const isLoading = activityLoading || courseLoading
   const { ready, containerRef } = useContentReady(

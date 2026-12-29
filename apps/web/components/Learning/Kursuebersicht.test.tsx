@@ -3,15 +3,23 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
-import { aufDerFlaecheLernen, darfVerwalten, KNOPF_GRUPPENFLAECHE, type AnbieterRolle, type Kurs } from '@/services/learning/verwaltung'
-import { beiRueckkehr, KursKarte, KursuebersichtAnsicht } from './Kursuebersicht'
-import SpaceRail from './SpaceRail'
+import { begonneneKurse } from '@/lib/learning/kursliste'
+import { beiRueckkehr } from '@/hooks/useFlaecheOeffnen'
+import { aufDerFlaecheLernen, KNOPF_GRUPPENFLAECHE, LERNBEREICH_AUS, type AnbieterRolle, type Kurs } from '@/services/learning/verwaltung'
+import KursKarte from './KursKarte'
+import { KursuebersichtAnsicht, type KursuebersichtAnsichtProps } from './Kursuebersicht'
 
-const kursAllein: Kurs = { course_id: 'kurs-a', course_uuid: 'course_kurs-a', titel: 'Bruchrechnen', gruppen: [], org_id: 1 }
-const kursInGruppe: Kurs = { course_id: 'kurs-b', course_uuid: 'course_kurs-b', titel: 'Geometrie', gruppen: [{ id: 7, name: 'Gruppe Nord' }, { id: 9, name: 'Gruppe Süd' }], org_id: 1 }
+const kurs = (felder: Partial<Kurs> & Pick<Kurs, 'course_id' | 'titel'>): Kurs => ({
+  course_uuid: `course_${felder.course_id}`, beschreibung: '', bild: null, org_id: 1, org_uuid: 'org_a',
+  sichtbarkeit: null, leitet: false, besucht_am: null, zuletzt: null, hat_uebungen: true, gruppen: [], ...felder,
+})
 
-const teilnehmend: AnbieterRolle[] = [{ org_id: 1, org_name: 'Anbieter A', rolle: 'teilnehmend' }]
-const admin: AnbieterRolle[] = [{ org_id: 1, org_name: 'Anbieter A', rolle: 'admin' }]
+const kursAllein = kurs({ course_id: 'kurs-a', titel: 'Bruchrechnen', besucht_am: '2026-12-01T08:00:00', zuletzt: '2026-12-02T08:00:00' })
+const kursInGruppe = kurs({ course_id: 'kurs-b', titel: 'Geometrie', gruppen: [{ id: 7, name: 'Gruppe Nord' }, { id: 9, name: 'Gruppe Süd' }] })
+const kursNeu = kurs({ course_id: 'kurs-c', titel: 'Nie geöffnet' })
+const kursGestern = kurs({ course_id: 'kurs-d', titel: 'Zuletzt benutzt', besucht_am: '2026-11-01T08:00:00', zuletzt: '2026-12-20T08:00:00' })
+
+const teilnehmend: AnbieterRolle[] = [{ org_id: 1, org_name: 'Anbieter A', slug: 'anbieter-a', demo: false, rolle: 'teilnehmend', darf_verwalten: false }]
 
 type Props = { children?: ReactNode; onClick?: () => void; type?: string }
 
@@ -27,35 +35,78 @@ afterEach(() => {
   globalThis.fetch = originalFetch
 })
 
-function ansicht(rollen: AnbieterRolle[], bereich: 'kurse' | 'verwaltung' = 'kurse') {
+const bereit = (kurse: Kurs[]): KursuebersichtAnsichtProps['zustand'] =>
+  ({ art: 'bereit', daten: { kurse, rollen: teilnehmend, darf_verwalten: false } })
+
+function ansicht(zustand: KursuebersichtAnsichtProps['zustand']) {
   return renderToStaticMarkup(
     <KursuebersichtAnsicht
-      bereich={bereich}
-      oeffnen={{}}
-      onOeffnen={() => undefined}
-      orgslug="anbieter-a"
-      zustand={{ art: 'bereit', daten: { kurse: [kursAllein, kursInGruppe], rollen } }}
+      oeffnen={{}} onNeuLaden={() => undefined} onOeffnen={() => undefined} orgslug="anbieter-a" zustand={zustand}
     />,
   )
 }
 
-describe('Kursübersicht', () => {
-  test('jede Karte zeigt Titel und den Knopf "Auf der Fläche lernen"', () => {
-    const html = renderToStaticMarkup(<KursKarte kurs={kursAllein} onOeffnen={() => undefined} />)
+const karte = (eintrag: Kurs) =>
+  renderToStaticMarkup(<KursKarte ansicht="lernen" kurs={eintrag} onOeffnen={() => undefined} orgslug="anbieter-a" />)
+
+describe('Seite „Lernen“', () => {
+  test('zeigt nur begonnene Kurse und Kurse der eigenen Gruppen', () => {
+    const html = ansicht(bereit([kursAllein, kursInGruppe, kursNeu]))
 
     expect(html).toContain('Bruchrechnen')
-    expect(html).toContain('Auf der Fläche lernen')
+    expect(html).toContain('Geometrie')
+    expect(html).not.toContain('Nie geöffnet')
+  })
+
+  test('die zuletzt genutzten stehen vorn, ohne Zeitpunkt am Ende', () => {
+    expect(begonneneKurse([kursInGruppe, kursAllein, kursNeu, kursGestern]).map((eintrag) => eintrag.course_id))
+      .toEqual(['kurs-d', 'kurs-a', 'kurs-b'])
+  })
+
+  test('begonnene Kurse haben „Weiter üben“ und „Lesen“, noch nicht begonnene „Üben“', () => {
+    expect(karte(kursAllein)).toContain('>Weiter üben<')
+    expect(karte(kursAllein)).toContain('>Lesen<')
+    expect(karte(kursInGruppe)).toContain('>Üben<')
+    expect(karte(kursInGruppe)).not.toContain('Weiter üben')
+    expect(karte({ ...kursAllein, hat_uebungen: false })).not.toContain('üben')
+  })
+
+  test('ohne Learning-Kennung gibt es weder „Weiter üben“ noch die Gruppenfläche', () => {
+    const html = karte({ ...kursInGruppe, course_uuid: 'course_x', course_id: null, besucht_am: '2026-12-01T08:00:00' })
+
+    expect(html).toContain('>Lesen<')
+    expect(html).not.toContain('üben')
     expect(html).not.toContain(KNOPF_GRUPPENFLAECHE)
   })
 
-  test('ein Klick auf den Knopf öffnet genau diesen Kurs', () => {
-    const geoeffnet: unknown[] = []
-    const karte = KursKarte({ kurs: kursAllein, onOeffnen: (id, gruppe) => geoeffnet.push([id, gruppe]) })
-    const knopf = buttons(karte).find((element) => renderToStaticMarkup(element).includes('Auf der Fläche lernen'))
+  test('nichts begonnen: der Text und der Weg zu den Kursen', () => {
+    for (const html of [ansicht(bereit([])), ansicht(bereit([kursNeu]))]) {
+      expect(html).toContain('Sie haben noch keinen Kurs begonnen')
+      expect(html).toMatch(/href="[^"]*\/courses"[^>]*>Kurse ansehen</)
+    }
+  })
 
-    expect(knopf).toBeDefined()
-    knopf?.props.onClick?.()
-    expect(geoeffnet).toEqual([['kurs-a', undefined]])
+  test('ein Ladefehler zeigt seine Meldung statt des leeren Textes', () => {
+    const html = ansicht({ art: 'fehler', text: 'Gerade nicht erreichbar.' })
+
+    expect(html).toContain('role="alert"')
+    expect(html).toContain('Gerade nicht erreichbar.')
+    expect(html).not.toContain('Sie haben noch keinen Kurs begonnen')
+    expect(ansicht({ art: 'laden' })).not.toContain('Sie haben noch keinen Kurs begonnen')
+  })
+
+  test('ohne Lernmodus steht der eigene Satz, nicht „erneut versuchen“', () => {
+    const html = ansicht({ art: 'aus' })
+
+    expect(LERNBEREICH_AUS).toBe('Der Lernbereich ist hier nicht eingeschaltet.')
+    expect(html).toContain(LERNBEREICH_AUS)
+    expect(html).not.toContain('Erneut versuchen')
+    expect(html).not.toContain('Sie haben noch keinen Kurs begonnen')
+  })
+
+  test('abgemeldet führt zur Anmeldung, „Im Browser üben“ bleibt', () => {
+    expect(ansicht({ art: 'abgemeldet' })).toContain('/login?next=%2Flearning')
+    expect(ansicht(bereit([kursAllein]))).toContain('/learning?bereich=browser')
   })
 
   test('das Öffnen ruft die Übergabe-Route und navigiert zur gelieferten Adresse', async () => {
@@ -103,7 +154,7 @@ describe('Kursübersicht', () => {
   })
 
   test('zeigt_knopf_gruppenflaeche_je_gruppe', () => {
-    const html = renderToStaticMarkup(<KursKarte kurs={kursInGruppe} onOeffnen={() => undefined} />)
+    const html = renderToStaticMarkup(<KursKarte ansicht="lernen" kurs={kursInGruppe} onOeffnen={() => undefined} orgslug="anbieter-a" />)
 
     expect(html).toContain('Gruppe: Gruppe Nord')
     expect(html).toContain('Gruppe: Gruppe Süd')
@@ -113,7 +164,9 @@ describe('Kursübersicht', () => {
 
   test('klick_gruppenflaeche_sendet_gruppe_id', async () => {
     const geoeffnet: unknown[] = []
-    const karte = KursKarte({ kurs: kursInGruppe, onOeffnen: (id, gruppe) => geoeffnet.push([id, gruppe]) })
+    const karte = KursKarte({
+      ansicht: 'lernen', kurs: kursInGruppe, onOeffnen: (id, gruppe) => geoeffnet.push([id, gruppe]), orgslug: 'anbieter-a',
+    })
     const knoepfe = buttons(karte).filter((element) => renderToStaticMarkup(element).includes('Gruppenfläche öffnen'))
 
     expect(knoepfe).toHaveLength(2)
@@ -132,52 +185,9 @@ describe('Kursübersicht', () => {
   })
 
   test('kein_gruppe_spaeter_text_mehr', () => {
-    const html = renderToStaticMarkup(<KursKarte kurs={kursInGruppe} onOeffnen={() => undefined} />)
+    const html = renderToStaticMarkup(<KursKarte ansicht="lernen" kurs={kursInGruppe} onOeffnen={() => undefined} orgslug="anbieter-a" />)
 
     expect(html).not.toContain('späteren Schritt')
     expect(html).not.toContain('kommt in einem')
-  })
-
-  test('Teilnehmende sehen keine Verwaltung, weder in der Leiste noch als Bereich', () => {
-    expect(darfVerwalten(teilnehmend)).toBe(false)
-
-    const html = ansicht(teilnehmend, 'verwaltung')
-    expect(html).toContain('Bruchrechnen')
-    expect(html).not.toContain('Verwaltung')
-    expect(html).not.toContain('data-testid="verwaltung"')
-  })
-
-  test('Admins, Kursleiter und Root sehen den Eintrag und den Bereich', () => {
-    expect(darfVerwalten(admin)).toBe(true)
-    expect(darfVerwalten([{ org_id: 2, org_name: 'Anbieter B', rolle: 'kursleiter' }])).toBe(true)
-    expect(darfVerwalten([{ org_id: 2, org_name: 'Anbieter B', rolle: 'root' }])).toBe(true)
-
-    expect(ansicht(admin)).toContain('Verwaltung')
-    expect(ansicht(admin, 'verwaltung')).toContain('data-testid="verwaltung"')
-  })
-
-  test('verwaltbare Kurse stehen nur in der Verwaltung, nicht unter "Meine Kurse"', () => {
-    const daten = {
-      kurse: [kursAllein], rollen: admin,
-      verwaltbare_kurse: [{ course_uuid: 'course_kurs-c', titel: 'Privat mit Gruppe', org_id: 1 }],
-    }
-    const seite = (bereich: 'kurse' | 'verwaltung') => renderToStaticMarkup(
-      <KursuebersichtAnsicht
-        bereich={bereich} oeffnen={{}} onOeffnen={() => undefined} orgslug="anbieter-a" zustand={{ art: 'bereit', daten }}
-      />,
-    )
-
-    expect(seite('verwaltung')).toContain('value="course_kurs-c"')
-    expect(seite('kurse')).not.toContain('Privat mit Gruppe')
-  })
-
-  test('die Leiste zeigt "Verwaltung" nur mit eigener Adresse', () => {
-    const ohne = renderToStaticMarkup(<SpaceRail coursesHref="/courses" learningHref="/learning" />)
-    const mit = renderToStaticMarkup(
-      <SpaceRail coursesHref="/courses" learningHref="/learning" verwaltungHref="/learning?bereich=verwaltung" />,
-    )
-
-    expect(ohne).not.toContain('Verwaltung')
-    expect(mit).toContain('Verwaltung')
   })
 })

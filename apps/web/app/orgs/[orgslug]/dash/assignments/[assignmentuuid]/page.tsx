@@ -19,11 +19,15 @@ import {
     Zap,
     BarChart3,
 } from 'lucide-react'
+import { GearSix } from '@phosphor-icons/react'
 import React, { useEffect } from 'react'
 import { AssignmentProvider, useAssignments } from '@components/Contexts/Assignments/AssignmentContext';
+import KursAnbieter, { Ladefehler, useDashboardOffen } from '@components/Contexts/KursAnbieter';
 import ToolTip from '@components/Objects/StyledElements/Tooltip/Tooltip';
 import { updateAssignment } from '@services/courses/assignments';
 import { useLHSession } from '@components/Contexts/LHSessionContext';
+import useAdminStatus from '@components/Hooks/useAdminStatus';
+import { useCourseRights } from '@components/Hooks/useCourseRights';
 import { useQueryClient } from '@tanstack/react-query';
 import { queryKeys } from '@/lib/query/keys';
 import toast from 'react-hot-toast';
@@ -40,21 +44,21 @@ import { useLHAnalytics, AnalyticsEvent } from '@services/analytics';
 const AssignmentSubmissionsSubPage = dynamic(() => import('./subpages/AssignmentSubmissionsSubPage'))
 const AssignmentAnalyticsSubPage = dynamic(() => import('./subpages/AssignmentAnalyticsSubPage'))
 
+/**
+ * Whether the API shows this person what others handed in, as `_is_assignment_instructor` decides it. A course
+ * lead without such a role may edit the assignment, but would see only submissions of their own here.
+ */
+function useMayGrade(): boolean {
+    const assignment = useAssignments() as { course_object?: { course_uuid?: string } | null }
+    const { rights } = useAdminStatus()
+    const { isOwner } = useCourseRights(assignment.course_object?.course_uuid ?? '')
+    return rights?.courses?.action_update === true || (rights?.courses?.action_update_own === true && isOwner)
+}
+
 function AssignmentEdit() {
     const { t } = useTranslation()
     const params = useParams<{ assignmentuuid: string; }>()
-    const searchParams = useSearchParams()
-    const [selectedSubPage, setSelectedSubPage] = React.useState(searchParams.get('subpage') || 'editor')
     const isMobile = useMediaQuery('(max-width: 767px)')
-    const { track } = useLHAnalytics('dashboard')
-
-    useEffect(() => {
-        if (selectedSubPage === 'submissions') {
-            track(AnalyticsEvent.AssignmentSubmissionsViewed, {})
-        }
-        // Fire one impression each time the submissions subpage is selected.
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [selectedSubPage])
 
     if (isMobile) {
         // TODO: Work on a better mobile experience
@@ -72,7 +76,45 @@ function AssignmentEdit() {
     
     return (
         <div className='flex w-full flex-col h-screen'>
-            <AssignmentProvider assignment_uuid={'assignment_' + params.assignmentuuid}>
+            <AssignmentProvider
+                assignment_uuid={'assignment_' + params.assignmentuuid}
+                errorPage={(error) => <Ladefehler error={error} />}
+            >
+                <AssignmentEditor key={params.assignmentuuid} assignmentuuid={params.assignmentuuid} />
+            </AssignmentProvider>
+        </div>
+    )
+}
+
+export default AssignmentEdit
+
+function AssignmentEditor({ assignmentuuid }: { assignmentuuid: string }) {
+    const assignment = useAssignments() as { assignment_object?: { org_slug?: string | null } }
+    return (
+        <KursAnbieter slug={assignment.assignment_object?.org_slug}>
+            <AssignmentPages assignmentuuid={assignmentuuid} />
+        </KursAnbieter>
+    )
+}
+
+function AssignmentPages({ assignmentuuid }: { assignmentuuid: string }) {
+    const { t } = useTranslation()
+    const searchParams = useSearchParams()
+    const [chosenSubPage, setSelectedSubPage] = React.useState(searchParams.get('subpage') || 'editor')
+    const mayGrade = useMayGrade()
+    const selectedSubPage = mayGrade ? chosenSubPage : 'editor'
+    const { track } = useLHAnalytics('dashboard')
+
+    useEffect(() => {
+        if (selectedSubPage === 'submissions') {
+            track(AnalyticsEvent.AssignmentSubmissionsViewed, {})
+        }
+        // Fire one impression each time the submissions subpage is selected.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [selectedSubPage])
+
+    return (
+        <>
                 <div className='flex flex-col bg-white z-10 nice-shadow relative'>
                     <div className='flex justify-between me-10 h-full'>
                         <div className="ps-10 me-10 tracking-tighter">
@@ -101,7 +143,7 @@ function AssignmentEdit() {
                                 <div>{t('dashboard.assignments.detail.tabs.editor')}</div>
                             </div>
                         </div>
-                        <div
+                        {mayGrade && <div
                             onClick={() => setSelectedSubPage('submissions')}
                             className={`flex space-x-4 py-2 w-fit text-center border-black transition-all ease-linear ${selectedSubPage === 'submissions'
                                 ? 'border-b-4'
@@ -112,8 +154,8 @@ function AssignmentEdit() {
                                 <UserRoundPen size={16} />
                                 <div>{t('dashboard.assignments.detail.tabs.submissions')}</div>
                             </div>
-                        </div>
-                        <div
+                        </div>}
+                        {mayGrade && <div
                             onClick={() => setSelectedSubPage('analytics')}
                             className={`flex space-x-4 py-2 w-fit text-center border-black transition-all ease-linear ${selectedSubPage === 'analytics'
                                 ? 'border-b-4'
@@ -124,24 +166,24 @@ function AssignmentEdit() {
                                 <BarChart3 size={16} />
                                 <div>{t('dashboard.assignments.detail.tabs.analytics')}</div>
                             </div>
-                        </div>
+                        </div>}
                     </div>
                 </div>
                 <div className="flex flex-1 min-h-0 w-full">
-                    {selectedSubPage === 'editor' && <AssignmentEditorSubPage assignmentuuid={params.assignmentuuid} />}
-                    {selectedSubPage === 'submissions' && <AssignmentSubmissionsSubPage assignment_uuid={params.assignmentuuid} />}
-                    {selectedSubPage === 'analytics' && <AssignmentAnalyticsSubPage assignment_uuid={params.assignmentuuid} />}
+                    {selectedSubPage === 'editor' && <AssignmentEditorSubPage assignmentuuid={assignmentuuid} />}
+                    {selectedSubPage === 'submissions' && <AssignmentSubmissionsSubPage assignment_uuid={assignmentuuid} />}
+                    {selectedSubPage === 'analytics' && <AssignmentAnalyticsSubPage assignment_uuid={assignmentuuid} />}
                 </div>
-            </AssignmentProvider>
-        </div>
+        </>
     )
 }
-
-export default AssignmentEdit
 
 function BrdCmpx() {
     const { t } = useTranslation()
     const assignment = useAssignments() as any
+    // A course lead comes here from the editor of the course; the list of all assignments is closed to them.
+    const dashboardOffen = useDashboardOffen()
+    const kurs = assignment?.course_object?.course_uuid?.replace('course_', '')
 
     useEffect(() => {
     }, [assignment])
@@ -149,7 +191,12 @@ function BrdCmpx() {
     return (
         <div className="pt-6 pb-4">
             <Breadcrumbs items={[
-                { label: t('common.assignments'), href: '/dash/assignments', icon: <Backpack size={14} /> },
+                ...(dashboardOffen
+                    ? [{ label: t('common.assignments'), href: '/dash/assignments', icon: <Backpack size={14} /> }]
+                    : [
+                        { label: 'Verwaltung', href: '/verwaltung', icon: <GearSix size={14} /> },
+                        ...(kurs ? [{ label: 'Kurs', href: `/dash/courses/course/${kurs}/content` }] : []),
+                    ]),
                 ...(assignment?.assignment_object?.title ? [{ label: assignment.assignment_object.title }] : [])
             ]} />
         </div>

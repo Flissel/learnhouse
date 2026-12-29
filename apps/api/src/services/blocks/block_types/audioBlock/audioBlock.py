@@ -8,9 +8,9 @@ from src.db.courses.activities import Activity
 from src.db.courses.blocks import Block, BlockRead, BlockTypeEnum
 from src.db.courses.courses import Course
 from src.db.users import AnonymousUser, PublicUser
-from src.security.org_auth import is_org_member, enforce_org_mfa
 from src.security.rbac import check_resource_access, AccessAction
 from src.services.blocks.utils.upload_files import upload_file_and_return_file_object
+from src.services.courses.datei_zugriff import verlange_kursdatei_zugriff
 
 
 async def create_audio_block(
@@ -122,13 +122,5 @@ async def get_audio_block(
         request, db_session, current_user, course.course_uuid, AccessAction.READ
     )
 
-    if not course.public and isinstance(current_user, PublicUser):
-        if not await is_org_member(current_user.id, block.org_id, db_session):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You do not have access to this resource",
-            )
-
-        # Org-wide two-factor policy, applied after the membership gate.
-        await enforce_org_mfa(current_user.id, block.org_id, db_session)  # pragma: no cover - guard mirrors tested call sites; enforce_org_mfa covered centrally
+    await verlange_kursdatei_zugriff(request, db_session, current_user, course, activity)
     return BlockRead.model_validate(block)

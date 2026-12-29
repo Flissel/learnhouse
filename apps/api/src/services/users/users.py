@@ -19,6 +19,8 @@ from src.services.users.emails import (
     send_account_creation_email,
 )
 from src.services.orgs.invites import get_invite_code
+from src.services.learning.austritt import anbieter_sperren, letzter_admin
+from src.services.roles.grants import require_may_change_account
 from src.services.users.avatars import upload_avatar
 from src.db.roles import Role, RoleRead
 from src.security.rbac.rbac import (
@@ -251,7 +253,7 @@ async def create_user(
     # already registered (account enumeration).
     conflict = (await db_session.execute(
         select(User).where(
-            (User.username == user.username) | (User.email == user.email)
+            (User.username == user.username) | (func.lower(User.email) == func.lower(user.email))
         )
     )).scalars().first()
 
@@ -540,6 +542,10 @@ async def update_user(
 
     # RBAC check
     await rbac_check(request, current_user, "update", user.user_uuid, db_session)
+
+    # SECURITY: these two are what the account is signed in and recovered with
+    if (user_object.email, user_object.username) != (user.email, user.username):
+        await require_may_change_account(db_session, current_user.id, user_id)
 
     # Reject phishing links in display-name fields on profile update.
     _reject_urls_in_profile_fields(
@@ -910,6 +916,15 @@ async def delete_user_by_id(
     # RBAC check
     await rbac_check(request, current_user, "delete", user.user_uuid, db_session)
 
+    # Nobody else changes who is a member in any of the user's organizations from here on
+    org_ids = (await db_session.execute(
+        select(UserOrganization.org_id).where(UserOrganization.user_id == user_id)
+    )).scalars().all()
+    for org_id in sorted(set(org_ids)):
+        await anbieter_sperren(db_session, org_id)
+    await rbac_check(request, current_user, "delete", user.user_uuid, db_session)
+    await require_may_change_account(db_session, current_user.id, user_id)
+
     # Capture identity before deletion for the confirmation ('goodbye') email.
     deleted_email = user.email
     deleted_username = user.username
@@ -928,16 +943,9 @@ async def delete_user_by_id(
         )
     )).scalars().all()
 
+    members_of_deleted_orgs = []
     for org_id in admin_org_ids:
-        other_admins = (await db_session.execute(
-            select(func.count()).select_from(UserOrganization).where(
-                UserOrganization.org_id == org_id,
-                UserOrganization.role_id == ADMIN_ROLE_ID,
-                UserOrganization.user_id != user_id,
-            )
-        )).scalar_one()
-
-        if other_admins:
+        if not await letzter_admin(db_session, org_id, [user_id]):
             # Another admin remains — keep the org, only drop this membership.
             continue
 
@@ -962,8 +970,7 @@ async def delete_user_by_id(
         await db_session.delete(org)
         await db_session.flush()
 
-        for member_id in member_ids:
-            _invalidate_session_cache(member_id)
+        members_of_deleted_orgs.extend(member_ids)
 
     # Remove any remaining org memberships (no CASCADE on this FK). Memberships
     # of orgs deleted above are already gone via the org-level CASCADE.
@@ -978,6 +985,9 @@ async def delete_user_by_id(
     # Delete user (all other FKs have ondelete="CASCADE")
     await db_session.delete(user)
     await db_session.commit()
+
+    for member_id in members_of_deleted_orgs:
+        _invalidate_session_cache(member_id)
 
     # Best-effort deletion confirmation email.
     if deleted_email:

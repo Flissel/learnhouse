@@ -88,6 +88,7 @@ interface Organization {
 interface Course {
   courseStructure: {
     course_uuid: string
+    org_uuid?: string | null
   }
 }
 
@@ -593,11 +594,12 @@ function AudioBlockComponent(props: ExtendedNodeViewProps) {
     setPlaylistMeta(null)
   }
 
-  // Build audio URLs
+  // Build audio URLs below the course's own provider
+  const orgUuid = course?.courseStructure?.org_uuid ?? org?.org_uuid
   const uploadAudioUrl =
-    blockObject?.source_type === 'upload' && blockObject.content && org?.org_uuid && course?.courseStructure.course_uuid
+    blockObject?.source_type === 'upload' && blockObject.content && orgUuid && course?.courseStructure.course_uuid
       ? getAudioBlockStreamUrl(
-          org.org_uuid,
+          orgUuid,
           course.courseStructure.course_uuid,
           blockObject.content.activity_uuid || extension.options.activity.activity_uuid,
           blockObject.block_uuid || '',
@@ -606,9 +608,9 @@ function AudioBlockComponent(props: ExtendedNodeViewProps) {
       : null
 
   const episodeAudioUrl =
-    blockObject?.source_type === 'episode' && blockObject.episode && org?.org_uuid
+    blockObject?.source_type === 'episode' && blockObject.episode && orgUuid
       ? getPodcastAudioStreamUrl(
-          org.org_uuid,
+          orgUuid,
           blockObject.episode.podcast_uuid,
           blockObject.episode.episode_uuid,
           blockObject.episode.audio_file
@@ -637,12 +639,12 @@ function AudioBlockComponent(props: ExtendedNodeViewProps) {
               <InlineAudioPlayer src={episodeAudioUrl} title={blockObject.episode?.title} />
             )}
 
-            {blockObject.source_type === 'podcast' && blockObject.podcast && org?.org_uuid && (
+            {blockObject.source_type === 'podcast' && blockObject.podcast && orgUuid && (
               playlistMeta?.episodes && playlistMeta.episodes.length > 0 ? (
                 <PlaylistPlayer
                   episodes={playlistMeta.episodes}
                   podcastName={blockObject.podcast.name}
-                  orgUUID={org.org_uuid}
+                  orgUUID={orgUuid}
                   podcastUUID={blockObject.podcast.podcast_uuid}
                 />
               ) : (
@@ -1048,12 +1050,12 @@ function AudioBlockComponent(props: ExtendedNodeViewProps) {
                   <InlineAudioPlayer src={episodeAudioUrl} title={blockObject.episode?.title} />
                 )}
 
-                {blockObject.source_type === 'podcast' && blockObject.podcast && org?.org_uuid && (
+                {blockObject.source_type === 'podcast' && blockObject.podcast && orgUuid && (
                   playlistMeta?.episodes && playlistMeta.episodes.length > 0 ? (
                     <PlaylistPlayer
                       episodes={playlistMeta.episodes}
                       podcastName={blockObject.podcast.name}
-                      orgUUID={org.org_uuid}
+                      orgUUID={orgUuid}
                       podcastUUID={blockObject.podcast.podcast_uuid}
                     />
                   ) : (

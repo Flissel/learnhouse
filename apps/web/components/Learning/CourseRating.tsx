@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { darfSchreiben } from '@/lib/auth/schreibschutz'
 import { getCourseRating, submitCourseRating } from '@/services/learning/practice'
 import { allesSuper, cleanKeywords, MAX_KEYWORD_LENGTH, prefillFrom, shouldPrefill, type Smiley } from '@/lib/learning/courseRatingModel'
 
@@ -42,6 +43,7 @@ export default function CourseRating({ courseUuid }: CourseRatingProps) {
   }, [courseId, token])
 
   async function send(chosen: Smiley, keywords: string[]) {
+    if (!darfSchreiben(token, setError)) return
     const cleaned = cleanKeywords(keywords)
     if (!cleaned.ok) {
       setError(`Ein Stichwort darf höchstens ${MAX_KEYWORD_LENGTH} Zeichen lang sein.`)
@@ -61,6 +63,7 @@ export default function CourseRating({ courseUuid }: CourseRatingProps) {
   }
 
   function everythingFine() {
+    if (!darfSchreiben(token, setError)) return
     const payload = allesSuper()
     touched.current = true
     setSmiley(payload.smiley)

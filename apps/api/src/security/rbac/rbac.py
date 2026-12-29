@@ -56,6 +56,7 @@ async def check_usergroup_access(
     This checks if:
     1. The resource is linked to any UserGroups
     2. If yes, whether the user is a member of any of those UserGroups
+    3. If not, whether the resource is a course set to "alle" that the user may read
 
     When access is denied because the resource belongs to a paid offer's UserGroup,
     raises HTTP 402 Payment Required instead of returning False.
@@ -96,6 +97,18 @@ async def check_usergroup_access(
     if membership:
         logger.info("[USERGROUP_ACCESS] User %s IS a member of UserGroup %s, granting access", user_id, membership.usergroup_id)
     else:
+        if await check_element_type(resource_uuid) == "courses":
+            from src.security.org_auth import enforce_org_mfa  # org_auth imports this package
+            from src.services.learning.sichtbarkeit import fuer_alle_lesbar
+
+            if await fuer_alle_lesbar(db_session, resource_uuid, user_id):
+                # Unlike check_resource_access, this path has not applied the owning org's
+                # sign-in rules yet; whoever gets in only through "alle" must meet them.
+                await enforce_org_mfa(
+                    user_id, await get_element_organization_id(resource_uuid, db_session), db_session
+                )
+                return True
+
         logger.info("[USERGROUP_ACCESS] User %s is NOT a member of any linked UserGroups %s, denying access", user_id, usergroup_ids)
 
         # Check if any of the blocking UserGroups is tied to a paid offer
@@ -211,7 +224,7 @@ async def authorization_verify_if_user_is_author(
         statement = select(ResourceAuthor).where(
             ResourceAuthor.resource_uuid == element_uuid,
             ResourceAuthor.user_id == user_id
-        )
+        ).order_by(ResourceAuthor.id)  # of two records the oldest counts, as in resource_access.py
         resource_author = (await db_session.execute(statement)).scalars().first()
 
         if resource_author:
@@ -238,12 +251,13 @@ async def _load_applicable_roles(
     """
     Load roles that may grant a user permission on a resource in ``target_org_id``.
 
-    A role applies when either (a) it belongs to the target organization and the
-    user holds it there, or (b) it is a global default role (``org_id IS NULL``)
-    and the user is a member of the target organization. When ``target_org_id``
-    is ``None`` (placeholder UUIDs used during top-level creation), every role
-    the user holds is returned — existence checks and org-scoped request bodies
-    gate those paths downstream.
+    A role applies only through the user's membership in the target organization:
+    the role held there, whether it belongs to that organization or is a global
+    default role (``org_id IS NULL``). Holding a global role in another
+    organization says nothing about this one. When ``target_org_id`` is ``None``
+    (placeholder UUIDs used during top-level creation), every role the user holds
+    is returned — existence checks and org-scoped request bodies gate those paths
+    downstream.
     """
     if target_org_id is None:
         statement = (
@@ -257,21 +271,11 @@ async def _load_applicable_roles(
         )
         return (await db_session.execute(statement)).scalars().all()
 
-    is_member_of_target = (await db_session.execute(
-        select(UserOrganization).where(
-            UserOrganization.user_id == user_id,
-            UserOrganization.org_id == target_org_id,
-        )
-    )).scalars().first()
-
-    if not is_member_of_target:
-        # Non-member: never grant role-based access to this org's resources.
-        return []
-
     statement = (
         select(Role)
         .join(UserOrganization)
         .where(UserOrganization.user_id == user_id)
+        .where(UserOrganization.org_id == target_org_id)
         .where((Role.org_id == target_org_id) | (Role.org_id == null()))
     )
     return (await db_session.execute(statement)).scalars().all()
@@ -325,13 +329,30 @@ async def _load_roles_for_user_target(
     A user row carries no org of its own, so the generic resolver answers None
     for it. Loading *every* role the caller holds there would let an admin of one
     organization update or delete an account that only belongs to another.
+
+    A role counts only through organizations whose two-factor and sign-in policies the
+    caller meets: editing a member's email or deleting the account is org administration.
     """
+    from src.security.org_auth import enforce_org_mfa  # org_auth imports this package
+
+    blocked_org_ids = []
+    for org_id in shared_org_ids:
+        try:
+            await enforce_org_mfa(user_id, org_id, db_session)
+        except HTTPException:
+            blocked_org_ids.append(org_id)
+
     statement = (
         select(Role)
         .join(UserOrganization)
         .where(UserOrganization.user_id == user_id)
+        # The membership must be a shared one too: a built-in role (org_id NULL) held in an
+        # unrelated organization says nothing about this target.
+        .where(UserOrganization.org_id.in_(shared_org_ids))
         .where(Role.org_id.in_(shared_org_ids) | (Role.org_id == null()))  # type: ignore[union-attr]
     )
+    if blocked_org_ids:
+        statement = statement.where(UserOrganization.org_id.not_in(blocked_org_ids))
     return (await db_session.execute(statement)).scalars().all()
 
 

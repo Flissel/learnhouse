@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { usePathname } from 'next/navigation'
 import { useOrg } from '@components/Contexts/OrgContext'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import {
   startRAGChatStream,
   sendRAGChatStream,
@@ -109,8 +109,9 @@ function BubbleInner({ orgslug, open, onOpenChange, sessionToLoad }: CopilotBubb
   const mutateSessions = () => queryClient.invalidateQueries({ queryKey: queryKeys.ai.ragSessions(orgslug) })
   const sessions: RAGChatSession[] = sessionsData || []
 
+  const person = usePerson()
   const { data: coursesData } = useQuery({
-    queryKey: queryKeys.courses.list(org?.slug || ''),
+    queryKey: queryKeys.courses.listFor(org?.slug || '', person),
     queryFn: () => getOrgCourses(org.slug, null, accessToken),
     enabled: !!(org?.slug && accessToken),
     staleTime: 60_000,

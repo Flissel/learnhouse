@@ -23,6 +23,7 @@ from src.security.org_auth import (
     require_org_role_permission,
     get_user_org_role,
 )
+from src.services.learning.kursleitung import darf_leitung_vergeben
 from src.security.security import (
     security_hash_token,
     security_token_needs_rehash,
@@ -83,6 +84,19 @@ def verify_token(provided_token: str, stored_hash: str) -> bool:
         bool: True if the token is valid
     """
     return security_verify_token(provided_token, stored_hash)
+
+
+async def _require_own_token_or_admin(token: APIToken, user_id: int, db_session: AsyncSession) -> None:
+    """403 unless this user made the token, or is an admin of its organization or a superadmin.
+
+    A token acts with what its creator may do, so changing it or holding its secret is
+    more than the right to manage tokens.
+    """
+    if token.created_by_user_id != user_id and not await darf_leitung_vergeben(db_session, user_id, token.org_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the creator of this API token or an admin of the organization can do this",
+        )
 
 
 async def create_api_token(
@@ -300,6 +314,8 @@ async def update_api_token(
             detail="API token not found",
         )
 
+    await _require_own_token_or_admin(token, current_user.id, db_session)
+
     # VERIFICATION 5: Validate rights if being updated
     if token_data.rights:
         user_role = await get_user_org_role(current_user.id, org_id, db_session)
@@ -392,6 +408,8 @@ async def regenerate_api_token(
             detail="API token not found",
         )
 
+    await _require_own_token_or_admin(token, current_user.id, db_session)
+
     if not token.is_active:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -404,6 +422,8 @@ async def regenerate_api_token(
     # Update the token
     token.token_prefix = token_prefix
     token.token_hash = token_hash
+    # Whoever holds the new secret answers for it: the token must not act for its previous creator.
+    token.created_by_user_id = current_user.id
     token.update_date = str(datetime.now())
 
     db_session.add(token)

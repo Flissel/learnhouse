@@ -178,8 +178,8 @@ export default function TaskFileObject({ view, user_id, assignmentTaskUUID, onGr
                 // even on a silent save. Without this the 60s-cached batch still
                 // holds the pre-upload submission, so a remount re-hydrates the
                 // old file UUID and the next save persists the stale one.
-                queryClient.setQueryData(
-                    queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid),
+                queryClient.setQueriesData(
+                    { queryKey: queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid) },
                     (old: any) => (old ? { ...old, [assignmentTaskUUID]: res.data ?? old[assignmentTaskUUID] } : old)
                 );
                 return true;
@@ -308,7 +308,7 @@ export default function TaskFileObject({ view, user_id, assignmentTaskUUID, onGr
                     </div>
                     {userSubmissions.fileUUID && !isLoading && assignmentTaskUUID && (
                         <Link
-                            href={getTaskFileSubmissionDir(org?.org_uuid, assignment.course_object.course_uuid, assignment.activity_object.activity_uuid, assignment.assignment_object.assignment_uuid, assignmentTaskUUID, userSubmissions.fileUUID)}
+                            href={getTaskFileSubmissionDir(assignment.course_object.org_uuid ?? org?.org_uuid, assignment.course_object.course_uuid, assignment.activity_object.activity_uuid, assignment.assignment_object.assignment_uuid, assignmentTaskUUID, userSubmissions.fileUUID)}
                             target='_blank'
                             className='flex flex-col rounded-lg bg-white text-gray-500 shadow-xs hover:shadow-md transition-shadow border border-gray-100 px-4 sm:px-5 py-4 space-y-1 items-center relative w-full sm:w-auto mx-auto'>
                             <div className='absolute top-0 end-0 transform translate-x-1/2 -translate-y-1/2 bg-emerald-500 rounded-full p-1.5 text-white flex justify-center items-center shadow-xs'>

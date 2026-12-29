@@ -1,10 +1,14 @@
 'use client'
 import React from 'react'
+import { usePathname } from 'next/navigation'
 import { useQuery } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
 import { getAPIUrl } from '@services/config/config'
 import { apiFetch } from '@services/utils/ts/requests'
 import { useAuth } from '@components/Contexts/AuthContext'
+import { Ladefehler } from '@components/Contexts/KursAnbieter'
+import { usePerson, useTokenDerAnsicht } from '@components/Contexts/LHSessionContext'
+import { AnmeldungNoetig } from '@components/Objects/Courses/KursNichtLesbar'
 import EditorSkeleton from './EditorSkeleton'
 import EditorWrapper from './EditorWrapper'
 import MarkdownActivity from '@components/Objects/Activities/Markdown/MarkdownActivity'
@@ -28,6 +32,9 @@ interface EditorLoaderProps {
  */
 export default function EditorLoader({ courseid: _courseid, activityuuid }: EditorLoaderProps) {
   const { accessToken: access_token } = useAuth()
+  const zugang = useTokenDerAnsicht()
+  const abgemeldet = usePerson() === 'anon' && !access_token
+  const pfad = usePathname() ?? '/'
   const [editorReady, setEditorReady] = React.useState(false)
 
   const { data: bootstrap, error: bootstrapError } = useQuery({
@@ -42,29 +49,20 @@ export default function EditorLoader({ courseid: _courseid, activityuuid }: Edit
   const org = bootstrap?.org
   const dataReady = Boolean(bootstrap)
 
-  if (bootstrapError) {
-    return (
-      <div className="flex flex-col items-center justify-center h-64 gap-3 text-gray-500">
-        <p className="text-sm">Failed to load editor. Please refresh the page.</p>
-        <button
-          onClick={() => window.location.reload()}
-          className="text-sm text-indigo-600 hover:underline"
-        >
-          Refresh
-        </button>
-      </div>
-    )
-  }
+  // Neither signing out nor a later failure must close a lesson that is open and may hold unsaved text.
+  if (!bootstrap && abgemeldet) return <AnmeldungNoetig pfad={pfad} />
+  if (!bootstrap && bootstrapError) return <Ladefehler error={bootstrapError} />
+
   const isMarkdownActivity = activity?.activity_sub_type === 'SUBTYPE_DYNAMIC_MARKDOWN'
   const isEmbedActivity = activity?.activity_sub_type === 'SUBTYPE_DYNAMIC_EMBED'
   const isResourceActivity = activity?.activity_sub_type === 'SUBTYPE_DYNAMIC_RESOURCE'
 
   if (isMarkdownActivity && dataReady) {
-    return <MarkdownActivity activity={activity} editable />
+    return <MarkdownActivity accessToken={zugang} activity={activity} editable />
   }
 
   if (isEmbedActivity && dataReady) {
-    return <EmbedActivity activity={activity} editable />
+    return <EmbedActivity accessToken={zugang} activity={activity} editable />
   }
 
   if (isResourceActivity && dataReady) {
@@ -98,6 +96,7 @@ export default function EditorLoader({ courseid: _courseid, activityuuid }: Edit
           }}
         >
           <EditorWrapper
+            accessToken={zugang}
             org={org}
             course={courseInfo}
             activity={activity}

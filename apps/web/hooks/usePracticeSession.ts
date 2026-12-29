@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { darfSchreiben } from '@/lib/auth/schreibschutz'
 import {
   answerPractice,
   askPracticeTutor,
@@ -34,9 +35,11 @@ export function usePracticeSession(courseId: string | null) {
   const token = session?.data?.tokens?.access_token as string | undefined
   const [state, setState] = useState<PracticeState>({ turn: null, busy: false })
 
-  // Another course: its own session.
+  // Another course: its own session. Signed out, the open task stays with its answer; when
+  // somebody else signs in, `KontoWechsel` builds the page anew.
+  useEffect(() => { setState({ turn: null, busy: false }) }, [courseId])
+
   useEffect(() => {
-    setState({ turn: null, busy: false })
     if (!courseId || !token) return
     // Continue the active session (shared with other surfaces); without one, nothing changes.
     let current = true
@@ -54,47 +57,48 @@ export function usePracticeSession(courseId: string | null) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [courseId, Boolean(token)])
 
-  const run = useCallback(async (work: () => Promise<Partial<PracticeState>>) => {
+  const run = useCallback(async (work: (_token: string) => Promise<Partial<PracticeState>>) => {
+    if (!darfSchreiben(token, (error) => setState((s) => ({ ...s, error })))) return
     setState((s) => ({ ...s, busy: true, error: undefined }))
     try {
-      const update = await work()
+      const update = await work(token)
       setState((s) => ({ ...s, ...update, busy: false }))
     } catch (error) {
       setState((s) => ({ ...s, busy: false, error: error instanceof Error ? error.message : 'Fehler' }))
     }
-  }, [])
+  }, [token])
 
-  const start = useCallback((mode: 'training' | 'exam') => run(async () => {
+  const start = useCallback((mode: 'training' | 'exam') => run(async (token) => {
     if (!courseId) throw new Error('Kein Kurs ausgewählt')
     const started = await startPractice(courseId, mode, token)
     const sessionId = started.result.session?.session_id
     if (!sessionId) throw new Error('Die Sitzung konnte nicht gestartet werden.')
     const next = await currentPractice(sessionId, token)
     return { turn: next.result.session ?? started.result.session ?? null, hint: undefined, tutor: undefined, canvas: undefined }
-  }), [courseId, run, token])
+  }), [courseId, run])
 
-  const submit = useCallback((answer: PracticeAnswer) => run(async () => {
+  const submit = useCallback((answer: PracticeAnswer) => run(async (token) => {
     const turn = state.turn
     if (!turn) throw new Error('Keine aktive Sitzung')
     const reply = await answerPractice(turn.session_id, turn.session_revision, answer, token)
     const after = reply.result.session ?? turn
     // Keep the answered task on screen with its feedback; the next one waits.
     return { turn: { ...after, task: turn.task, state: after.state === 'active' ? 'active' : turn.state }, pending: after, hint: undefined }
-  }), [run, state.turn, token])
+  }), [run, state.turn])
 
-  const next = useCallback(() => run(async () => {
+  const next = useCallback(() => run(async (token) => {
     const turn = state.turn
     if (!turn) throw new Error('Keine aktive Sitzung')
     const fresh = state.pending ?? (await currentPractice(turn.session_id, token)).result.session ?? turn
     return { turn: { ...fresh, feedback: null }, pending: null, hint: undefined, tutor: undefined, canvas: undefined }
-  }), [run, state.pending, state.turn, token])
+  }), [run, state.pending, state.turn])
 
-  const openCanvas = useCallback(() => run(async () => {
+  const openCanvas = useCallback(() => run(async (token) => {
     const turn = state.turn
     if (!turn?.task) throw new Error('Keine offene Aufgabe')
     const opened = await openPracticeCanvas(turn.session_id, turn.task.id, token)
     return { canvas: { taskId: turn.task.id, url: opened.page_url, submitted: false } }
-  }), [run, state.turn, token])
+  }), [run, state.turn])
 
   // The drawing page (another origin) reports the submission; only that page counts.
   useEffect(() => {
@@ -109,14 +113,14 @@ export function usePracticeSession(courseId: string | null) {
     return () => window.removeEventListener('message', onMessage)
   }, [state.canvas])
 
-  const hint = useCallback(() => run(async () => {
+  const hint = useCallback(() => run(async (token) => {
     const turn = state.turn
     if (!turn?.task) throw new Error('Keine offene Aufgabe')
     const reply = await hintPractice(turn.session_id, turn.task.id, token)
     return { hint: hintText(reply.result.hint) ?? 'Kein Hinweis verfügbar.' }
-  }), [run, state.turn, token])
+  }), [run, state.turn])
 
-  const ask = useCallback((question: string) => run(async () => {
+  const ask = useCallback((question: string) => run(async (token) => {
     const turn = state.turn
     if (!turn || !courseId) throw new Error('Starte zuerst eine Lernsitzung.')
     const reply = await askPracticeTutor(turn.session_id, courseId, question, token)
@@ -126,7 +130,7 @@ export function usePracticeSession(courseId: string | null) {
     const plain = (text: string) => text.replace(/\s*\((?:S\d+(?:,\s*)?)+\)/g, '').replace(/\bS\d+\b/g, 'der Quelle')
     // Only the answer reaches the learner (see AgentPanel): the answer already ends with a question.
     return { tutor: { answer: plain(tutor.answer) } }
-  }), [courseId, run, state.turn, token])
+  }), [courseId, run, state.turn])
 
   return { state, start, submit, next, hint, ask, openCanvas, signedIn: Boolean(token) }
 }

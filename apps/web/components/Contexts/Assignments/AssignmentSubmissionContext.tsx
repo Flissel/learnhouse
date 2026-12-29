@@ -1,6 +1,6 @@
 'use client'
 import React from 'react'
-import { useLHSession } from '../LHSessionContext'
+import { useLHSession, usePersonDerAnsicht } from '../LHSessionContext'
 import { getAPIUrl } from '@services/config/config'
 import { apiFetch } from '@services/utils/ts/requests'
 import { useQuery } from '@tanstack/react-query'
@@ -12,9 +12,11 @@ export const AssignmentTaskSubmissionsContext = React.createContext<Record<strin
 function AssignmentSubmissionProvider({ children, assignment_uuid }: { children: React.ReactNode, assignment_uuid: string }) {
     const session = useLHSession() as any
     const accessToken = session?.data?.tokens?.access_token
+    // Signed out, the tasks keep the answers they show.
+    const person = usePersonDerAnsicht()
 
     const { data: assignmentSubmission } = useQuery({
-        queryKey: queryKeys.assignments.submission(assignment_uuid),
+        queryKey: queryKeys.assignments.submission(assignment_uuid, person),
         queryFn: () => apiFetch(`${getAPIUrl()}assignments/${assignment_uuid}/submissions/me`, accessToken),
         enabled: !!(assignment_uuid && accessToken),
         staleTime: 60_000,
@@ -23,7 +25,7 @@ function AssignmentSubmissionProvider({ children, assignment_uuid }: { children:
     // Single batch fetch of every per-task submission for this user. Replaces
     // N per-task /submissions/me calls that each Task*Object used to make.
     const { data: taskSubmissionsMap } = useQuery({
-        queryKey: queryKeys.assignments.taskSubmission(assignment_uuid),
+        queryKey: queryKeys.assignments.taskSubmission(assignment_uuid, person),
         queryFn: () => apiFetch(`${getAPIUrl()}assignments/${assignment_uuid}/tasks/submissions/me`, accessToken),
         enabled: !!(assignment_uuid && accessToken),
         staleTime: 60_000,

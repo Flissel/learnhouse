@@ -95,6 +95,11 @@ async def _member(
     return u
 
 
+@pytest.fixture(autouse=True)
+def _creator(admin_user):
+    """Who made the tokens (id 1): an admin of the org, as creating one requires."""
+
+
 @pytest.fixture
 def reader_token(org):
     return _token(org.id, USERS_READ_RIGHTS)

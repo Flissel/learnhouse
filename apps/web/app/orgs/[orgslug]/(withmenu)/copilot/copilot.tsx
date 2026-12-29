@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import { useOrg } from '@components/Contexts/OrgContext'
 import AuthenticatedClientElement from '@components/Security/AuthenticatedClientElement'
 import ReactMarkdown from 'react-markdown'
@@ -136,10 +136,11 @@ export function CopilotChat({ orgslug }: CopilotProps) {
 
   const mutateSessions = () => queryClient.invalidateQueries({ queryKey: queryKeys.ai.ragSessions(orgslug) })
 
+  const person = usePerson()
   const { data: coursesData } = useQuery({
-    queryKey: queryKeys.courses.list(org?.slug),
+    queryKey: queryKeys.courses.listFor(org?.slug, person),
     queryFn: () => getOrgCourses(org.slug, null, accessToken),
-    enabled: !!org?.slug,
+    enabled: !!org?.slug && person !== undefined,
     staleTime: 60_000,
   })
   const courses = coursesData?.data || coursesData || []

@@ -18,7 +18,7 @@ from src.db.courses.courses import Course
 from src.db.usergroup_resources import UserGroupResource
 from src.db.usergroups import UserGroup
 from src.db.users import PublicUser
-from src.security.rbac import AccessAction, check_resource_access
+from src.security.rbac import AccessAction, check_resource_access, deny_if_only_open_to_all
 
 
 async def _load_chapter_and_course(chapter_uuid, db_session):
@@ -159,9 +159,9 @@ async def get_chapter_usergroups(
     db_session: AsyncSession,
 ) -> List[dict]:
     _, course = await _load_chapter_and_course(chapter_uuid, db_session)
-    await check_resource_access(
+    deny_if_only_open_to_all(await check_resource_access(
         request, db_session, current_user, course.course_uuid, AccessAction.READ
-    )
+    ))
     return await _list_usergroups_for_resource(chapter_uuid, db_session)
 
 
@@ -207,7 +207,7 @@ async def get_activity_usergroups(
     db_session: AsyncSession,
 ) -> List[dict]:
     _, course = await _load_activity_and_course(activity_uuid, db_session)
-    await check_resource_access(
+    deny_if_only_open_to_all(await check_resource_access(
         request, db_session, current_user, course.course_uuid, AccessAction.READ
-    )
+    ))
     return await _list_usergroups_for_resource(activity_uuid, db_session)

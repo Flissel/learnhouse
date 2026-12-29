@@ -13,7 +13,6 @@ import { useRouter } from 'next/navigation'
 import React from 'react'
 import toast from 'react-hot-toast'
 import { useQueryClient } from '@tanstack/react-query'
-import { queryKeys } from '@/lib/query/keys'
 import UserAvatar from '@components/Objects/UserAvatar'
 import {
   DropdownMenu,
@@ -30,6 +29,8 @@ type Course = {
   description: string
   thumbnail_image: string
   org_id: string | number
+  /** The course's own provider; without it the opened one. */
+  org_uuid?: string
   update_date: string
   authors?: Array<{
     user: {
@@ -124,7 +125,7 @@ const CourseThumbnailLanding: React.FC<PropsType> = ({ course, orgslug, customLi
     try {
       await deleteCourseFromBackend(course.course_uuid, session.data?.tokens?.access_token)
       await revalidateTags(['courses'], orgslug)
-      queryClient.invalidateQueries({ queryKey: queryKeys.courses.list(orgslug) })
+      queryClient.invalidateQueries({ queryKey: ['courses'] })
       toast.success(t('courses.course_deleted_success'))
       router.refresh()
     } catch (error) {
@@ -135,7 +136,7 @@ const CourseThumbnailLanding: React.FC<PropsType> = ({ course, orgslug, customLi
   }
 
   const thumbnailImage = course.thumbnail_image
-    ? getCourseThumbnailMediaDirectory(org?.org_uuid, course.course_uuid, course.thumbnail_image)
+    ? getCourseThumbnailMediaDirectory(course.org_uuid ?? org?.org_uuid, course.course_uuid, course.thumbnail_image)
     : '/empty_thumbnail.png'
 
   return (

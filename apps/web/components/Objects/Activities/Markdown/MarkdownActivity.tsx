@@ -6,8 +6,8 @@ import rehypeHighlight from 'rehype-highlight'
 import rehypeRaw from 'rehype-raw'
 import { WarningCircle, ArrowClockwise, FloppyDisk, MarkdownLogo, SpinnerGap } from '@phosphor-icons/react'
 import { updateActivity } from '@services/courses/activities'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
 import toast from 'react-hot-toast'
+import { darfSchreiben } from '@/lib/auth/schreibschutz'
 import 'github-markdown-css/github-markdown-light.css'
 
 function toRawUrl(url: string): string {
@@ -36,12 +36,12 @@ function toRawUrl(url: string): string {
 interface MarkdownActivityProps {
   activity: any
   editable?: boolean
+  /** What to save with when `editable`: the token of whoever opened the editor. */
+  accessToken?: string
   style?: React.CSSProperties
 }
 
-function MarkdownActivity({ activity, editable = false, style }: MarkdownActivityProps) {
-  const session = useLHSession() as any
-  const access_token = session?.data?.tokens?.access_token
+function MarkdownActivity({ activity, editable = false, accessToken, style }: MarkdownActivityProps) {
   const markdownUrl = activity.content?.markdown_url || ''
 
   const [markdown, setMarkdown] = useState<string | null>(null)
@@ -80,14 +80,15 @@ function MarkdownActivity({ activity, editable = false, style }: MarkdownActivit
   }, [markdownUrl, fetchMarkdown])
 
   const handleSaveUrl = async () => {
-    if (!editUrl.trim()) return
+    if (!editUrl.trim() || !darfSchreiben(accessToken, toast.error)) return
     setSaving(true)
     try {
-      await updateActivity(
+      const res = await updateActivity(
         { content: { markdown_url: editUrl.trim() } },
         activity.activity_uuid,
-        access_token
+        accessToken
       )
+      if (!res.success) throw res
       toast.success('Markdown URL updated')
       fetchMarkdown(editUrl.trim())
     } catch {

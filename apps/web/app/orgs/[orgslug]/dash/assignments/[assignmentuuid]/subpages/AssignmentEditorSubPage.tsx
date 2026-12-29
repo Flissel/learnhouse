@@ -4,6 +4,7 @@ import { LayoutList } from 'lucide-react'
 import React from 'react'
 import AssignmentTasks from '../_components/Tasks'
 import { AssignmentProvider } from '@components/Contexts/Assignments/AssignmentContext'
+import { Ladefehler } from '@components/Contexts/KursAnbieter'
 import dynamic from 'next/dynamic';
 import { useTranslation } from 'react-i18next';
 const AssignmentTaskEditor = dynamic(() => import('../_components/TaskEditor/TaskEditor'))
@@ -20,7 +21,7 @@ function AssignmentEditorSubPage({ assignmentuuid }: { assignmentuuid: string })
                 <AssignmentTasks assignment_uuid={'assignment_' + assignmentuuid} />
             </div>
             <div className='flex grow nice-shadow h-full w-full'>
-                <AssignmentProvider assignment_uuid={'assignment_' + assignmentuuid}>
+                <AssignmentProvider assignment_uuid={'assignment_' + assignmentuuid} errorPage={(error) => <Ladefehler error={error} />}>
                     <AssignmentTaskEditor page='general' />
                 </AssignmentProvider>
             </div>

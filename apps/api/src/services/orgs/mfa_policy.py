@@ -112,8 +112,13 @@ async def evaluate_mfa_compliance(
     db_session: AsyncSession,
     user: User,
     org_id: int,
+    count_join_date: bool = True,
 ) -> MFAComplianceState:
-    """Decide whether ``user`` may currently act inside ``org_id``."""
+    """Decide whether ``user`` may currently act inside ``org_id``.
+
+    ``count_join_date=False`` measures the grace period from the policy date alone. For gaining a
+    higher role: otherwise leaving and rejoining would restart the period.
+    """
     policy = await get_org_mfa_policy(db_session, org_id)
 
     if not policy.require_2fa:
@@ -139,7 +144,7 @@ async def evaluate_mfa_compliance(
             )
         )
     ).scalars().first()
-    joined = _parse_dt(membership.creation_date) if membership else None
+    joined = _parse_dt(membership.creation_date) if membership and count_join_date else None
 
     # Later of "policy switched on" and "user joined this org" — see the
     # SecurityAdminToggle docstring for why the max() is load-bearing.
@@ -166,7 +171,9 @@ async def evaluate_mfa_compliance(
 MFA_POLICY_ERROR_CODE = "MFA_REQUIRED_BY_ORG"
 
 
-async def is_org_mfa_blocking(db_session: AsyncSession, user_id: int, org_id: int) -> Optional[MFAComplianceState]:
+async def is_org_mfa_blocking(
+    db_session: AsyncSession, user_id: int, org_id: int, count_join_date: bool = True
+) -> Optional[MFAComplianceState]:
     """Return the compliance state when the user must be stopped, else None.
 
     Memoized per DB session: a single page load can run several access checks
@@ -178,7 +185,7 @@ async def is_org_mfa_blocking(db_session: AsyncSession, user_id: int, org_id: in
         db_session._mfa_policy_cache = {}
         cache = db_session._mfa_policy_cache
 
-    key = (user_id, org_id)
+    key = (user_id, org_id) if count_join_date else (user_id, org_id, "policy_date_only")
     if key in cache:
         return cache[key]
 
@@ -193,7 +200,7 @@ async def is_org_mfa_blocking(db_session: AsyncSession, user_id: int, org_id: in
                 await db_session.execute(select(User).where(User.id == user_id))
             ).scalars().first()
             if user is not None:
-                state = await evaluate_mfa_compliance(db_session, user, org_id)
+                state = await evaluate_mfa_compliance(db_session, user, org_id, count_join_date)
                 if state.blocking:
                     result = state
     except HTTPException:  # pragma: no cover - defensive: surface a policy 403 unchanged
@@ -227,8 +234,10 @@ def mfa_policy_exception(state: MFAComplianceState) -> HTTPException:
     )
 
 
-async def enforce_org_mfa_policy(db_session: AsyncSession, user_id: int, org_id: int) -> None:
+async def enforce_org_mfa_policy(
+    db_session: AsyncSession, user_id: int, org_id: int, count_join_date: bool = True
+) -> None:
     """Raise 403 if ``user_id`` is past their two-factor deadline in ``org_id``."""
-    state = await is_org_mfa_blocking(db_session, user_id, org_id)
+    state = await is_org_mfa_blocking(db_session, user_id, org_id, count_join_date)
     if state is not None:
         raise mfa_policy_exception(state)

@@ -13,27 +13,50 @@ Access Rules:
     - UserGroup-linked + Published + User in Group: UserGroup members only
     - Not Public + Not in UserGroup: Authenticated users only
     - Author of resource: Always accessible to author
+    - Course set to "alle" + Published: every member of any org on this deployment
 - Communities: Don't have a published field, only use public flag
 """
 
 import logging
+from collections.abc import Collection
 from typing import Union, Optional
 from fastapi import HTTPException, Request, status
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.db.courses.courses import Course
+from src.db.learning import kurse as _kurse  # noqa: F401  (its tables are read on every course check)
 from src.db.users import AnonymousUser, PublicUser, APITokenUser
 from src.db.resource_authors import ResourceAuthor, ResourceAuthorshipEnum, ResourceAuthorshipStatusEnum
+from src.db.user_organizations import UserOrganization
 from src.db.usergroup_resources import UserGroupResource
 from src.db.usergroup_user import UserGroupUser
 from src.security.rbac.types import AccessAction, AccessContext, AccessDecision, ResourceConfig
 from src.security.rbac.config import get_resource_config, RESOURCE_CONFIGS
+from src.security.rbac.constants import ADMIN_OR_MAINTAINER_ROLE_IDS
 from src.security.rbac.rbac import (
     authorization_verify_based_on_roles,
     authorization_verify_based_on_org_admin_status,
 )
+from src.security.superadmin import is_user_superadmin
 
 logger = logging.getLogger(__name__)
+
+
+# The authorships that open a resource to its author; a REPORTER is none.
+AUTHOR_AUTHORSHIPS = (
+    ResourceAuthorshipEnum.CREATOR,
+    ResourceAuthorshipEnum.MAINTAINER,
+    ResourceAuthorshipEnum.CONTRIBUTOR,
+)
+
+
+def api_token_has_right(api_token_user: APITokenUser, resource_type: str, action: str) -> bool:
+    """Whether the token carries this right. Says nothing about the organization it is for."""
+    rights = api_token_user.rights
+    if isinstance(rights, dict):
+        return bool((rights.get(resource_type) or {}).get(f"action_{action}", False))
+    return bool(getattr(getattr(rights, resource_type, None), f"action_{action}", False))
 
 
 class ResourceAccessChecker:
@@ -70,6 +93,60 @@ class ResourceAccessChecker:
         self._public_published_cache: dict[str, tuple[bool, bool]] = {}
         self._usergroup_cache: dict[tuple[str, bool], bool] = {}
         self._parent_uuid_cache: dict[str, Optional[str]] = {}
+        self._open_to_all_cache: dict[str, bool] = {}
+
+    async def preload_courses(self, courses: Collection[Course]) -> None:
+        """
+        Answer what the read rules ask about these courses in a fixed number of queries.
+
+        Only fills the memoization caches: check_access still decides, course by
+        course, in its own order and after the owning org's sign-in rules.
+        """
+        by_uuid = {course.course_uuid: course for course in courses}
+        self._resource_cache.update(by_uuid)
+        user_id = self._get_user_id()
+        if not by_uuid or user_id == 0:
+            return
+        uuids = list(by_uuid)
+
+        authors = (await self.db_session.execute(
+            select(ResourceAuthor)
+            .where(ResourceAuthor.user_id == user_id, ResourceAuthor.resource_uuid.in_(uuids))
+            .order_by(ResourceAuthor.id)
+        )).scalars().all()
+        authorship: dict[str, bool] = {}
+        for author in authors:
+            authorship.setdefault(author.resource_uuid, self._is_valid_authorship(author))
+
+        is_superadmin = await is_user_superadmin(user_id, self.db_session)
+        memberships = (await self.db_session.execute(
+            select(UserOrganization.org_id, UserOrganization.role_id).where(UserOrganization.user_id == user_id)
+        )).all()
+        member_org_ids = {org_id for org_id, _ in memberships}
+        admin_org_ids = {org_id for org_id, role_id in memberships if role_id in ADMIN_OR_MAINTAINER_ROLE_IDS}
+
+        links = (await self.db_session.execute(
+            select(UserGroupResource.resource_uuid, UserGroupUser.id)
+            .outerjoin(
+                UserGroupUser,
+                (UserGroupUser.usergroup_id == UserGroupResource.usergroup_id) & (UserGroupUser.user_id == user_id),
+            )
+            .where(UserGroupResource.resource_uuid.in_(uuids))
+        )).all()
+        linked = {uuid for uuid, _ in links}
+        in_group = {uuid for uuid, membership_id in links if membership_id is not None}
+
+        from src.services.learning.sichtbarkeit import fuer_alle_lesbare
+
+        open_to_all = await fuer_alle_lesbare(self.db_session, user_id, Course.course_uuid.in_(uuids))
+
+        for uuid, course in by_uuid.items():
+            self._author_cache[uuid] = authorship.get(uuid, False)
+            self._admin_cache[uuid] = is_superadmin or course.org_id in admin_org_ids
+            self._usergroup_cache[(uuid, course.public)] = (
+                uuid in in_group if uuid in linked else is_superadmin or course.org_id in member_org_ids
+            )
+            self._open_to_all_cache[uuid] = uuid in open_to_all
 
     async def check_access(
         self,
@@ -371,6 +448,20 @@ class ResourceAccessChecker:
                         action="read",
                     )
 
+        # Rule 6: Course set to "alle": readable for every member of any org here, whatever
+        # groups are linked. Last, so everyone with another way in keeps that reason.
+        # Reading only; the owning org's sign-in rules ran before.
+        if config.resource_type == "courses" and user_id and is_published:
+            if await self._is_open_to_all_members(resource_uuid):
+                return AccessDecision(
+                    allowed=True,
+                    reason="Course is open to all members of this deployment",
+                    via_open_to_all=True,
+                    resource_uuid=resource_uuid,
+                    user_id=user_id,
+                    action="read",
+                )
+
         # All checks failed
         return AccessDecision(
             allowed=False,
@@ -554,15 +645,7 @@ class ResourceAccessChecker:
                     action=action.value,
                 )
 
-            rights = api_token_user.rights
-            if isinstance(rights, dict):
-                resource_rights = rights.get(config.resource_type, {})
-                has_permission = resource_rights.get("action_create", False)
-            else:
-                resource_rights = getattr(rights, config.resource_type, None)
-                has_permission = getattr(resource_rights, "action_create", False) if resource_rights else False
-
-            if has_permission:
+            if api_token_has_right(api_token_user, config.resource_type, "create"):
                 return AccessDecision(
                     allowed=True,
                     reason="API token has create permission",
@@ -604,15 +687,7 @@ class ResourceAccessChecker:
                 action=action.value,
             )
 
-        rights = api_token_user.rights
-        if isinstance(rights, dict):
-            resource_rights = rights.get(config.resource_type, {})
-            has_permission = resource_rights.get(f"action_{action.value}", False)
-        else:
-            resource_rights = getattr(rights, config.resource_type, None)
-            has_permission = getattr(resource_rights, f"action_{action.value}", False) if resource_rights else False
-
-        if has_permission:
+        if api_token_has_right(api_token_user, config.resource_type, action.value):
             return AccessDecision(
                 allowed=True,
                 reason=f"API token has {action.value} permission",
@@ -761,25 +836,19 @@ class ResourceAccessChecker:
         statement = select(ResourceAuthor).where(
             ResourceAuthor.resource_uuid == resource_uuid,
             ResourceAuthor.user_id == user_id
-        )
+        ).order_by(ResourceAuthor.id)
         resource_author = (await self.db_session.execute(statement)).scalars().first()
 
-        if not resource_author:
-            self._author_cache[resource_uuid] = False
-            return False
-
-        valid_authorships = [
-            ResourceAuthorshipEnum.CREATOR,
-            ResourceAuthorshipEnum.MAINTAINER,
-            ResourceAuthorshipEnum.CONTRIBUTOR,
-        ]
-
-        is_valid = (
-            resource_author.authorship in valid_authorships and
-            resource_author.authorship_status == ResourceAuthorshipStatusEnum.ACTIVE
-        )
+        is_valid = resource_author is not None and self._is_valid_authorship(resource_author)
         self._author_cache[resource_uuid] = is_valid
         return is_valid
+
+    @staticmethod
+    def _is_valid_authorship(resource_author: ResourceAuthor) -> bool:
+        return (
+            resource_author.authorship in AUTHOR_AUTHORSHIPS and
+            resource_author.authorship_status == ResourceAuthorshipStatusEnum.ACTIVE
+        )
 
     async def _enforce_org_mfa_policy(self, resource_uuid: str, config: ResourceConfig) -> None:
         """Block a signed-in user who is past their org's two-factor deadline.
@@ -827,6 +896,18 @@ class ResourceAccessChecker:
             self.request, user_id, "read", resource_uuid, self.db_session
         )
         self._admin_cache[resource_uuid] = result
+        return result
+
+    async def _is_open_to_all_members(self, course_uuid: str) -> bool:
+        """Is this course set to "alle", and the current user a member of any org?"""
+        cached = self._open_to_all_cache.get(course_uuid)
+        if cached is not None:
+            return cached
+
+        from src.services.learning.sichtbarkeit import fuer_alle_lesbar
+
+        result = await fuer_alle_lesbar(self.db_session, course_uuid, self._get_user_id())
+        self._open_to_all_cache[course_uuid] = result
         return result
 
     async def _check_usergroup_membership(self, resource_uuid: str, is_public: bool = False) -> bool:
@@ -1002,6 +1083,40 @@ def _get_request_checker(
         # request.state may be unavailable in non-HTTP contexts (tests, tasks)
         pass
     return checker
+
+
+def forget_access_answers(request: Request) -> None:
+    """Let the next check in this request read the database again, e.g. after waiting for a lock."""
+    try:
+        request.state.rbac_checker = None
+    except Exception:
+        # as in _get_request_checker: then nothing was kept either
+        pass
+
+
+async def preload_course_access(
+    request: Request,
+    db_session: AsyncSession,
+    current_user: Union[PublicUser, AnonymousUser, APITokenUser],
+    courses: Collection[Course],
+) -> None:
+    """For lists: call this before check_resource_access is asked about each course.
+
+    Pass the same request, session and user object to both; that is what ties
+    the answers together."""
+    await _get_request_checker(request, db_session, current_user).preload_courses(courses)
+
+
+def deny_if_only_open_to_all(decision: AccessDecision) -> None:
+    """403 for whoever reads the course only because it is open to all ("alle").
+
+    That opens a course for reading and practising. Reads that serve managing or
+    copying it call this after their READ check; every other way in passes."""
+    if decision.via_open_to_all is True:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This course is open to you for reading only",
+        )
 
 
 async def check_resource_access(

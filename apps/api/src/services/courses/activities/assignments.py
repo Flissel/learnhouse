@@ -42,7 +42,6 @@ from src.db.courses.assignments import (
 )
 from src.db.courses.courses import Course
 from src.db.organizations import Organization
-from src.db.trail_runs import TrailRun
 from src.db.trail_steps import TrailStep
 from src.db.users import AnonymousUser, PublicUser, User, APITokenUser
 from src.security.features_utils.usage import (
@@ -56,6 +55,10 @@ from src.security.rbac import (
     check_resource_access,
     AccessAction,
 )
+from src.services.courses.activities.activities import (
+    ist_lektion_vorenthalten,
+    readable_activity_ids,
+)
 from src.services.courses.activities.uploads.sub_file import upload_submission_file
 from src.services.courses.activities.uploads.tasks_ref_files import (
     upload_reference_file,
@@ -65,6 +68,7 @@ from src.services.courses.activities.quiz_modes import (
     resolve_response_type,
     score_question,
 )
+from src.services.learning.besuch import besuch_beginnen, durchlauf_von
 from src.services.trail.trail import check_trail_presence
 from src.services.courses.certifications import (
     check_course_completion_and_create_certificate,
@@ -157,6 +161,29 @@ async def authorize_assignment_access(
     await check_resource_access(request, db_session, current_user, course_uuid, access_action)
 
 
+async def _deny_withheld_assignment(
+    request: Request,
+    db_session: AsyncSession,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    activity: Activity | None,
+    course: Course,
+) -> None:
+    """403 if the lesson the assignment belongs to is locked for this person, or a draft.
+
+    An API token that passed ``authorize_assignment_access`` reads like an instructor,
+    see ``_is_assignment_instructor``. Handing in, answering, uploading and retrying are
+    refused too. Someone's own submissions stay readable for them: the endpoints for those
+    do not call this.
+    """
+    if isinstance(current_user, APITokenUser) or activity is None:
+        return
+    if await ist_lektion_vorenthalten(request, activity, course, current_user, db_session):
+        raise HTTPException(
+            status_code=403,
+            detail="This assignment belongs to an activity that is not available to you",
+        )
+
+
 async def _is_assignment_instructor(
     request: Request,
     current_user: PublicUser | AnonymousUser | APITokenUser,
@@ -174,6 +201,27 @@ async def _is_assignment_instructor(
     return await authorization_verify_based_on_roles(
         request, current_user.id, "update", course_uuid, db_session
     )
+
+
+async def _may_change_tasks(
+    request: Request,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    course_uuid: str,
+    db_session: AsyncSession,
+) -> bool:
+    """Whether ``update_assignment_task`` would let this person or token through.
+
+    They read tasks whole: the editor saves what it loaded, and a task read without its
+    answer key would be saved without it. Wider than ``_is_assignment_instructor`` (a
+    course lead needs no role) and says nothing about other people's submissions.
+    """
+    try:
+        await authorize_assignment_access(request, db_session, current_user, course_uuid, AccessAction.UPDATE)
+    except HTTPException as refusal:
+        if refusal.status_code != 403:
+            raise
+        return False
+    return True
 
 
 def _is_assignment_past_due(assignment: Assignment) -> bool:
@@ -1047,9 +1095,10 @@ async def read_assignment(
     db_session: AsyncSession,
 ):
     statement = (
-        select(Assignment, Course.course_uuid, Activity.activity_uuid)
+        select(Assignment, Course, Activity, Organization.slug)
         .join(Course, Course.id == Assignment.course_id)  # type: ignore
         .join(Activity, Activity.id == Assignment.activity_id)  # type: ignore
+        .join(Organization, Organization.id == Course.org_id)  # type: ignore
         .where(Assignment.assignment_uuid == assignment_uuid)
     )
     row = (await db_session.execute(statement)).first()
@@ -1060,13 +1109,15 @@ async def read_assignment(
             detail="Assignment not found",
         )
 
-    assignment, course_uuid, activity_uuid = row
+    assignment, course, activity, org_slug = row
 
-    await authorize_assignment_access(request, db_session, current_user, course_uuid, AccessAction.READ)
+    await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    await _deny_withheld_assignment(request, db_session, current_user, activity, course)
 
     result = AssignmentRead.model_validate(assignment)
-    result.course_uuid = course_uuid
-    result.activity_uuid = activity_uuid
+    result.course_uuid = course.course_uuid
+    result.activity_uuid = activity.activity_uuid
+    result.org_slug = org_slug
     return result
 
 
@@ -1077,7 +1128,7 @@ async def read_assignment_from_activity_uuid(
     db_session: AsyncSession,
 ):
     statement = (
-        select(Assignment, Course.course_uuid, Activity.activity_uuid)
+        select(Assignment, Course, Activity)
         .join(Activity, Activity.id == Assignment.activity_id)  # type: ignore
         .join(Course, Course.id == Assignment.course_id)  # type: ignore
         .where(Activity.activity_uuid == activity_uuid)
@@ -1090,13 +1141,14 @@ async def read_assignment_from_activity_uuid(
             detail="Assignment not found",
         )
 
-    assignment, course_uuid, activity_uuid_val = row
+    assignment, course, activity = row
 
-    await authorize_assignment_access(request, db_session, current_user, course_uuid, AccessAction.READ)
+    await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    await _deny_withheld_assignment(request, db_session, current_user, activity, course)
 
     result = AssignmentRead.model_validate(assignment)
-    result.course_uuid = course_uuid
-    result.activity_uuid = activity_uuid_val
+    result.course_uuid = course.course_uuid
+    result.activity_uuid = activity.activity_uuid
     return result
 
 
@@ -1339,24 +1391,28 @@ async def read_assignment_tasks(
 
     # RBAC check
     await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    await _deny_withheld_assignment(
+        request, db_session, current_user, await db_session.get(Activity, assignment.activity_id), course
+    )
 
-    # Students must not receive the answer key in the task payload. Instructors
-    # see everything; a reveal-eligible student (own submission GRADED +
+    # Students must not receive the answer key in the task payload. Whoever may
+    # change the tasks sees everything; a reveal-eligible student (own submission GRADED +
     # show_correct_answers, no retries left) sees the per-answer keys but never
     # the CODE solution or hidden tests; everyone else gets a full strip.
-    is_instructor = await _is_assignment_instructor(request, current_user, course.course_uuid, db_session)
+    may_change = await _may_change_tasks(request, current_user, course.course_uuid, db_session)
     reveal_to_student = (
-        not is_instructor
+        not may_change
         and await _student_may_see_answer_key(current_user, assignment, db_session)
     )
 
     result = []
     for assignment_task in (await db_session.execute(statement)).scalars().all():
         read = AssignmentTaskRead.model_validate(assignment_task)
-        if not is_instructor:
+        if not may_change:
             read.contents = _strip_answer_key(
                 read.contents, keep_answer_keys=reveal_to_student
             )
+            read.answer_key_withheld = True
         result.append(read)
     return result
 
@@ -1401,18 +1457,21 @@ async def read_assignment_task(
 
     # RBAC check
     await authorize_assignment_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    await _deny_withheld_assignment(
+        request, db_session, current_user, await db_session.get(Activity, assignment.activity_id), course
+    )
 
-    # Strip the answer key unless instructor. A reveal-eligible student sees the
+    # Strip the answer key unless they may change the task. A reveal-eligible student sees the
     # per-answer keys but never the CODE solution or hidden tests (keep_answer_keys).
     read = AssignmentTaskRead.model_validate(assignmenttask)
-    is_instructor = await _is_assignment_instructor(request, current_user, course.course_uuid, db_session)
-    if not is_instructor:
+    if not await _may_change_tasks(request, current_user, course.course_uuid, db_session):
         reveal_to_student = await _student_may_see_answer_key(
             current_user, assignment, db_session
         )
         read.contents = _strip_answer_key(
             read.contents, keep_answer_keys=reveal_to_student
         )
+        read.answer_key_withheld = True
     return read
 
 
@@ -1486,8 +1545,12 @@ async def put_assignment_task_reference_file(
     await db_session.commit()
     await db_session.refresh(assignment_task)
 
-    # return assignment task read
-    return AssignmentTaskRead.model_validate(assignment_task)
+    # A token that may only create gets this far, but must not read the solutions.
+    read = AssignmentTaskRead.model_validate(assignment_task)
+    if not await _may_change_tasks(request, current_user, course.course_uuid, db_session):
+        read.contents = _strip_answer_key(read.contents)
+        read.answer_key_withheld = True
+    return read
 
 
 async def put_assignment_task_submission_file(
@@ -1547,6 +1610,7 @@ async def put_assignment_task_submission_file(
             status_code=403,
             detail="You must be enrolled in this course to submit files"
         )
+    await _deny_withheld_assignment(request, db_session, current_user, activity, course)
 
     # Enforce the submission deadline for student sessions, matching the
     # task-submission and submit-for-grading write paths (file uploads bypassed
@@ -1983,6 +2047,9 @@ async def handle_assignment_task_submission(
             # Session students need READ on the course; the token was already
             # authorized via assignments.create in _resolve_token_submission_user.
             await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+            await _deny_withheld_assignment(
+                request, db_session, current_user, await db_session.get(Activity, assignment.activity_id), course
+            )
     else:
         # SECURITY: Instructors/admins need update permission to grade
         await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.UPDATE)
@@ -2190,12 +2257,14 @@ async def read_user_assignment_task_submissions_me_batch(
 ):
     """Return a map of {assignment_task_uuid: submission | None} for the
     current user across every task in the assignment, in a single round trip.
-    Replaces N per-task /submissions/me calls from the activity view."""
+    Replaces N per-task /submissions/me calls from the activity view.
+    Of an assignment locked for them (or a draft) only the tasks they have a submission for are named."""
     _block_api_tokens(current_user)
 
     assignment_row = (await db_session.execute(
-        select(Assignment, Course.course_uuid)
+        select(Assignment, Course, Activity)
         .join(Course, Course.id == Assignment.course_id)  # type: ignore
+        .outerjoin(Activity, Activity.id == Assignment.activity_id)  # type: ignore
         .where(Assignment.assignment_uuid == assignment_uuid)
     )).first()
 
@@ -2205,9 +2274,12 @@ async def read_user_assignment_task_submissions_me_batch(
             detail="Assignment not found",
         )
 
-    assignment, course_uuid = assignment_row
+    assignment, course, activity = assignment_row
 
-    await check_resource_access(request, db_session, current_user, course_uuid, AccessAction.READ)
+    await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    is_withheld = activity is not None and await ist_lektion_vorenthalten(
+        request, activity, course, current_user, db_session
+    )
 
     rows = (await db_session.execute(
         select(AssignmentTask, AssignmentTaskSubmission)
@@ -2230,6 +2302,7 @@ async def read_user_assignment_task_submissions_me_batch(
             AssignmentTaskSubmissionRead.model_validate(sub) if sub else None
         )
         for task, sub in rows
+        if sub or not is_withheld
     }
 
 
@@ -2569,6 +2642,9 @@ async def create_assignment_submission(
         submitter = current_user
         # RBAC check
         await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+        await _deny_withheld_assignment(
+            request, db_session, current_user, await db_session.get(Activity, assignment.activity_id), course
+        )
         is_instructor = await authorization_verify_based_on_roles(
             request, current_user.id, "update", course.course_uuid, db_session
         )
@@ -2740,25 +2816,9 @@ async def create_assignment_submission(
         db_session=db_session,
     )
 
-    statement = select(TrailRun).where(
-        TrailRun.trail_id == trail.id,
-        TrailRun.course_id == course.id,
-        TrailRun.user_id == user.id,
-    )
-    trailrun = (await db_session.execute(statement)).scalars().first()
-
-    if not trailrun:
-        trailrun = TrailRun(
-            trail_id=trail.id if trail.id is not None else 0,
-            course_id=course.id if course.id is not None else 0,
-            org_id=course.org_id,
-            user_id=user.id,  # type: ignore
-            creation_date=str(datetime.now()),
-            update_date=str(datetime.now()),
-        )
-        db_session.add(trailrun)
-        await db_session.commit()
-        await db_session.refresh(trailrun)
+    await besuch_beginnen(db_session, user.id, course)  # type: ignore
+    await db_session.commit()
+    trailrun = await durchlauf_von(db_session, user.id, course.id)  # type: ignore
 
     statement = select(TrailStep).where(
         TrailStep.trailrun_id == trailrun.id,
@@ -3129,6 +3189,9 @@ async def update_assignment_submission(
                 status_code=403,
                 detail="You can only update your own submissions",
             )
+        await _deny_withheld_assignment(
+            request, db_session, current_user, await db_session.get(Activity, assignment.activity_id), course
+        )
         # Students may not touch the grade or status either.
         for protected_field in ("grade", "submission_status"):
             if hasattr(assignment_user_submission_object, protected_field):
@@ -3287,6 +3350,9 @@ async def retry_assignment_submission(
     # Only READ permission is required: the student is rescheduling their
     # own work, not editing the assignment configuration.
     await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    await _deny_withheld_assignment(
+        request, db_session, current_user, await db_session.get(Activity, assignment.activity_id), course
+    )
 
     # Row-level lock on the user's submission so two concurrent retries can't
     # both read attempt_number=N, pass the cap check, and increment to N+1 —
@@ -3903,6 +3969,9 @@ async def get_assignments_from_course(
     statement = select(Assignment).where(Assignment.course_id == course.id)
     if not await _is_assignment_instructor(request, current_user, course.course_uuid, db_session):
         statement = statement.where(Assignment.published == True)  # noqa: E712
+        # Assignments of locked or unpublished activities: refused one by one, left out here.
+        readable = await readable_activity_ids(request, course, current_user, db_session)
+        statement = statement.where(Assignment.activity_id.in_(readable))  # type: ignore[attr-defined]
     assignments = (await db_session.execute(statement)).scalars().all()
 
     # return assignments read

@@ -18,6 +18,15 @@ function AssignmentTaskContentEdit() {
     }
         , [assignment_task, assignmentTaskStateHook])
 
+    // The editor saves what it was given: without the solutions it would erase them and cost learners their points.
+    if (assignment_task?.assignmentTask.answer_key_withheld) {
+        return (
+            <p className="text-sm font-medium text-gray-600" role="status">
+                Diese Frage wurde ohne ihre Lösungen geladen. Damit sie nicht verloren gehen, lässt sich der Inhalt hier nicht bearbeiten.
+            </p>
+        )
+    }
+
     return (
         <div>
             {assignment_task?.assignmentTask.assignment_type === 'QUIZ' && <TaskQuizObject view='teacher' />}

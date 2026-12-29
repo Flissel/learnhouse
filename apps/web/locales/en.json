@@ -429,8 +429,6 @@
     "you_own_this_course_description": "You have purchased this course and have full access to all content.",
     "paid_course": "Paid Course",
     "paid_course_description": "This course requires purchase to access its content.",
-    "join_org_required": "Organization Membership Required",
-    "join_org_required_description": "You need to join this organization to enroll in courses.",
     "join_organization": "Join Organization",
     "purchase_course_title": "Purchase Course",
     "purchase_course_description": "Select a payment option to access this course",
@@ -498,6 +496,7 @@
     "image": "Image",
     "upload_image": "Upload Image",
     "choose_from_gallery": "Choose from Gallery",
+    "generate_with_ai": "Generate with AI",
     "paste_from_clipboard": "Paste from Clipboard",
     "no_image_in_clipboard": "No image found in clipboard",
     "clipboard_read_error": "Failed to read from clipboard",
@@ -2186,6 +2185,8 @@
             "delete_link": "Delete link",
             "link_to_usergroup": "Link to a UserGroup"
           },
+          "count_one": "{{count}} group",
+          "count_other": "{{count}} groups",
           "modals": {
             "link_title": "Link Course to a UserGroup",
             "link_description": "Choose a UserGroup to link this course to. Users from this UserGroup will have access to this course.",

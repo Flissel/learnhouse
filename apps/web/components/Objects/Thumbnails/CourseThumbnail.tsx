@@ -13,7 +13,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
 import { getCourseMetadata } from '@services/courses/courses'
 import { BookMinus, FilePenLine, Settings2, MoreVertical, Copy, Download, CheckSquare, Square, Lock } from 'lucide-react'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import Link from 'next/link'
 import React from 'react'
 import toast from 'react-hot-toast'
@@ -34,6 +34,8 @@ type Course = {
   description: string
   thumbnail_image: string
   org_id: string | number
+  /** The course's own provider; without it the opened one. */
+  org_uuid?: string
   update_date: string
   public?: boolean
   published?: boolean
@@ -67,6 +69,7 @@ function CourseThumbnail({ course, orgslug, customLink, isDashboard = false, isS
   const { t, i18n } = useTranslation()
   const org = useOrg() as any
   const session = useLHSession() as any
+  const person = usePerson()
   const queryClient = useQueryClient()
   const { track } = useLHAnalytics('learner')
 
@@ -81,8 +84,9 @@ function CourseThumbnail({ course, orgslug, customLink, isDashboard = false, isS
 
   // Prefetch course meta on hover so the course page feels instant
   const handleMouseEnter = () => {
+    if (person === undefined) return
     queryClient.prefetchQuery({
-      queryKey: queryKeys.courses.meta(cleanUuid),
+      queryKey: queryKeys.courses.metaFor(cleanUuid, person),
       queryFn: () => getCourseMetadata(cleanUuid, {}, session?.data?.tokens?.access_token, { slim: true }),
       staleTime: 60_000,
     })
@@ -149,7 +153,7 @@ function CourseThumbnail({ course, orgslug, customLink, isDashboard = false, isS
   }
 
   const thumbnailImage = course.thumbnail_image
-    ? getCourseThumbnailMediaDirectory(org?.org_uuid, course.course_uuid, course.thumbnail_image)
+    ? getCourseThumbnailMediaDirectory(course.org_uuid ?? org?.org_uuid, course.course_uuid, course.thumbnail_image)
     : '/empty_thumbnail.png'
 
   const courseLink = customLink ? customLink : getUriWithOrg(orgslug, `/course/${removeCoursePrefix(course.course_uuid)}`)

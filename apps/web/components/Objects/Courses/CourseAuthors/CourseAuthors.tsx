@@ -13,6 +13,7 @@ import useAdminStatus from '@components/Hooks/useAdminStatus'
 import { useOrg } from '@components/Contexts/OrgContext'
 import { createCourseUpdate, deleteCourseUpdate } from '@services/courses/updates'
 import toast from 'react-hot-toast'
+import { darfSchreiben } from '@/lib/auth/schreibschutz'
 import ConfirmationModal from '@components/Objects/StyledElements/ConfirmationModal/ConfirmationModal'
 import dayjs from 'dayjs'
 import relativeTime from 'dayjs/plugin/relativeTime'
@@ -231,13 +232,15 @@ const NewUpdateForm = ({ setSelectedView }: { setSelectedView: (view: string) =>
       return errors
     },
     onSubmit: async (values) => {
+      const access_token = session.data?.tokens?.access_token
+      if (!darfSchreiben(access_token, toast.error)) return
       const body = {
         title: values.title,
         content: values.content,
         course_uuid: course.courseStructure.course_uuid,
         org_id: org.id
       }
-      const res = await createCourseUpdate(body, session.data?.tokens?.access_token)
+      const res = await createCourseUpdate(body, access_token)
       if (res.status === 200) {
         toast.success(t('courses.update_added_success'))
         setSelectedView('list')

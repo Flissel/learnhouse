@@ -41,7 +41,7 @@ from src.services.auth.session import (
 from src.services.orgs.auth_policy import auth_policy_exception, evaluate_org_auth
 from src.services.orgs.mfa_policy import evaluate_mfa_compliance, get_org_mfa_policy
 from src.services.security.rate_limiting import check_rate_limit, get_client_ip
-from src.security.org_auth import is_org_admin
+from src.security.org_auth import enforce_org_mfa, is_org_admin
 from src.db.organization_config import OrganizationConfig
 from src.db.user_organizations import UserOrganization
 from src.routers.auth import get_token_expiry_ms, set_auth_cookies
@@ -528,6 +528,7 @@ async def api_get_org_security_policy(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "NOT_ORG_ADMIN", "message": "Only org admins can view this setting."},
         )
+    await enforce_org_mfa(user.id, org_id, db_session)
 
     return await _org_security_policy_payload(db_session, org_id)
 
@@ -573,6 +574,10 @@ async def api_set_org_mfa_policy(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "NOT_ORG_ADMIN", "message": "Only org admins can change this setting."},
         )
+    # An admin whom the policy stops must meet it before changing it; otherwise it would only bind the
+    # admins who choose to follow it. Enrolling and signing in again are account routes and stay open;
+    # a platform superadmin is exempt and remains the way out of a policy nobody can meet.
+    await enforce_org_mfa(user.id, org_id, db_session)
 
     # Self-lockout guard. With grace_days=0 an admin without a second factor
     # would be blocked from their own org the instant this saves — and there
@@ -701,6 +706,7 @@ async def api_org_mfa_compliance_list(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "NOT_ORG_ADMIN", "message": "Only org admins can view this."},
         )
+    await enforce_org_mfa(user.id, org_id, db_session)
 
     statement = (
         select(User, UserMFA)
@@ -760,7 +766,7 @@ async def api_org_mfa_compliance_list(
     ),
     tags=["auth"],
     responses={
-        403: {"description": "Not an org admin, or target is a platform superadmin"},
+        403: {"description": "Not an org admin, or target is a platform superadmin or has more rights in one of their orgs"},
         404: {"description": "Target user is not a member of this org"},
         400: {"description": "Cannot reset your own factor here — use /mfa/disable"},
     },
@@ -774,6 +780,7 @@ async def api_org_reset_member_mfa(
     from src.security.org_auth import get_user_org
     from src.security.superadmin import is_user_superadmin
     from src.services.auth.mfa import disable_mfa
+    from src.services.roles.grants import may_change_account
 
     admin = await _require_human_user(current_user, db_session)
 
@@ -782,6 +789,7 @@ async def api_org_reset_member_mfa(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "NOT_ORG_ADMIN", "message": "Only org admins can reset a member's two-factor."},
         )
+    await enforce_org_mfa(admin.id, org_id, db_session)
 
     # Two-factor is a property of the account, not of a membership: UserMFA and
     # UserMFABackupCode have no org column, so disable_mfa below strips the
@@ -814,6 +822,16 @@ async def api_org_reset_member_mfa(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "TARGET_IS_SUPERADMIN", "message": "You cannot reset this user's two-factor."},
+        )
+
+    # The factor guards the whole account (see above), so what holds for changing its email holds here.
+    if not await may_change_account(db_session, admin.id, user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "TARGET_HAS_MORE_RIGHTS",
+                "message": "You need at least this user's rights in all their organizations to reset their two-factor.",
+            },
         )
 
     had_factor = await get_user_mfa(db_session, user_id) is not None

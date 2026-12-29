@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from src.security.auth import resolve_acting_user_id
-from src.security.rbac import check_resource_access, AccessAction
+from src.security.rbac import check_resource_access, deny_if_only_open_to_all, AccessAction
 from src.security.features_utils.usage import check_feature_access
 from src.services.webhooks.dispatch import dispatch_webhooks
 
@@ -151,7 +151,13 @@ async def get_activity_versions(
             detail="Course not found",
         )
 
-    await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    deny_if_only_open_to_all(
+        await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    )
+
+    from src.services.courses.activities.activities import ist_lektion_vorenthalten  # imports this module
+
+    withheld = await ist_lektion_vorenthalten(request, activity, course, current_user, db_session)
 
     # Get versions with user info
     statement = (
@@ -171,7 +177,7 @@ async def get_activity_versions(
             activity_id=version.activity_id,
             org_id=version.org_id,
             version_number=version.version_number,
-            content=version.content,
+            content={} if withheld else version.content,
             created_by_id=version.created_by_id,
             created_at=version.created_at,
             created_by_username=user.username if user else None,
@@ -215,7 +221,13 @@ async def get_activity_version(
             detail="Course not found",
         )
 
-    await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    deny_if_only_open_to_all(
+        await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    )
+
+    from src.services.courses.activities.activities import ist_lektion_vorenthalten  # imports this module
+
+    withheld = await ist_lektion_vorenthalten(request, activity, course, current_user, db_session)
 
     # Get specific version with user info
     statement = (
@@ -240,7 +252,7 @@ async def get_activity_version(
         activity_id=version.activity_id,
         org_id=version.org_id,
         version_number=version.version_number,
-        content=version.content,
+        content={} if withheld else version.content,
         created_by_id=version.created_by_id,
         created_at=version.created_at,
         created_by_username=user.username if user else None,
@@ -288,7 +300,9 @@ async def get_activity_state(
             detail="Course not found",
         )
 
-    await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    deny_if_only_open_to_all(
+        await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    )
 
     return ActivityStateRead(
         activity_uuid=activity.activity_uuid,

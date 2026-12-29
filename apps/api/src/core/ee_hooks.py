@@ -67,6 +67,11 @@ def is_multi_org_allowed() -> bool:
     return mode in ('ee', 'saas')
 
 
+def has_ee_activity_paid_access() -> bool:
+    """Whether EE checks payment per activity; without it every activity is free."""
+    return hasattr(get_ee_hooks(), "check_activity_paid_access")
+
+
 async def check_ee_activity_paid_access(request, activity_id, user, db_session) -> bool:
     """
     Check if a user has paid access to an activity via EE.

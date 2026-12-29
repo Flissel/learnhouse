@@ -8,10 +8,12 @@ from src.security.rbac.rbac import (
     authorization_verify_if_user_is_anon,
 )
 from src.security.org_auth import require_org_role_permission, get_user_org_role
+from src.security.rbac.constants import ADMIN_ROLE_ID
 from src.security.superadmin import is_user_superadmin
 from src.db.users import AnonymousUser, APITokenUser, PublicUser
 from src.security.auth import resolve_acting_user_id
-from src.db.roles import Role, RoleCreate, RoleRead, RoleUpdate, RoleTypeEnum
+from src.services.roles.grants import first_exceeding
+from src.db.roles import Role, RoleCreate, RoleRead, RoleUpdate, RoleTypeEnum, rights_problem
 from src.db.organizations import Organization
 from fastapi import HTTPException, Request
 from datetime import datetime
@@ -168,6 +170,11 @@ async def create_role(
                         detail="Dashboard permission 'action_access' must be a boolean",
                     )
 
+        # As sent: ``role`` no longer shows names that Rights does not know
+        sent = role_object.rights if isinstance(role_object.rights, dict) else rights_dict
+        if problem := rights_problem(sent):
+            raise HTTPException(status_code=400, detail=problem)
+
         # Convert back to dict if it was a model
         if not isinstance(role.rights, dict):
             role.rights = rights_dict
@@ -179,29 +186,13 @@ async def create_role(
     create_role_user_id = resolve_acting_user_id(current_user)
     if not await is_user_superadmin(create_role_user_id, db_session):
         user_role = await get_user_org_role(create_role_user_id, role.org_id, db_session)
-        if role.rights and isinstance(role.rights, dict) and user_role and user_role.rights and isinstance(user_role.rights, dict):
-            for right_key, right_permissions in role.rights.items():
-                # right_permissions may be a non-dict value for unexpected keys
-                # in a raw rights dict; calling .items() on it would raise an
-                # AttributeError (HTTP 500). Skip anything that isn't a dict.
-                if not isinstance(right_permissions, dict):
-                    continue
-                if right_key in user_role.rights:
-                    user_right_permissions = user_role.rights[right_key]
-                    for perm_key, perm_value in right_permissions.items():
-                        if isinstance(perm_value, bool) and perm_value:
-                            if isinstance(user_right_permissions, dict) and perm_key in user_right_permissions:
-                                user_has_perm = user_right_permissions[perm_key]
-                                if not user_has_perm:
-                                    raise HTTPException(
-                                        status_code=403,
-                                        detail=f"You cannot create a role with '{perm_key}' permission for '{right_key}' as you don't have this permission yourself",
-                                    )
-                            else:
-                                raise HTTPException(
-                                    status_code=403,
-                                    detail=f"You cannot create a role with '{perm_key}' permission for '{right_key}' as you don't have this permission yourself",
-                                )
+        if user_role and user_role.rights and isinstance(user_role.rights, dict):
+            exceeding = first_exceeding(role.rights, user_role.rights, by_admin=user_role.id == ADMIN_ROLE_ID)
+            if exceeding:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"You cannot create a role with '{exceeding[1]}' permission for '{exceeding[0]}' as you don't have this permission yourself",
+                )
 
     # Complete the role object
     role.role_uuid = f"role_{uuid4()}"
@@ -394,31 +385,19 @@ async def update_role(
     _seat_role_id = role.id
     _was_dashboard_role = _role_grants_dashboard_access(role)
 
-    # Complete the role object
-    role.update_date = str(datetime.now())
-
     # Remove the role_id from the role_object
     del role_object.role_id
 
     # Update only the fields that were passed in
     update_data = role_object.model_dump(exclude_unset=True)
 
-    # Update the role with the new data
-    for key, value in update_data.items():
-        if value is not None:
-            setattr(role, key, value)
+    new_rights = update_data.get('rights')
 
     # ============================================================================
     # VALIDATE RIGHTS STRUCTURE if rights are being updated
     # ============================================================================
-    if role.rights:
-        # Convert Rights model to dict if needed
-        if isinstance(role.rights, dict):
-            # It's already a dict
-            rights_dict = role.rights
-        else:
-            # It's a Pydantic model, convert to dict
-            rights_dict = role.rights.model_dump()
+    if new_rights:
+        rights_dict = new_rights
 
         # Validate rights structure - check for required top-level keys
         required_rights = [
@@ -488,30 +467,32 @@ async def update_role(
                         detail="Dashboard permission 'action_access' must be a boolean",
                     )
 
-        # Convert back to dict if it was a model
-        if not isinstance(role.rights, dict):
-            role.rights = rights_dict
+        if problem := rights_problem(rights_dict):
+            raise HTTPException(status_code=400, detail=problem)
 
     # ============================================================================
     # VERIFICATION: Ensure user cannot escalate a role to have higher permissions
-    # than they themselves hold (superadmins skip this check).
+    # than they themselves hold (superadmins skip this check). Nothing is written to
+    # the role before this: it may be the user's own, whose rights are compared here.
     # ============================================================================
     update_role_user_id = resolve_acting_user_id(current_user)
-    if 'rights' in update_data and not await is_user_superadmin(update_role_user_id, db_session):
+    if new_rights and not await is_user_superadmin(update_role_user_id, db_session):
         user_role = await get_user_org_role(update_role_user_id, role.org_id, db_session)
-        if role.rights and isinstance(role.rights, dict) and user_role and user_role.rights and isinstance(user_role.rights, dict):
-            for right_key, right_permissions in role.rights.items():
-                if not isinstance(right_permissions, dict):
-                    continue
-                user_right_permissions = user_role.rights.get(right_key)
-                for perm_key, perm_value in right_permissions.items():
-                    if isinstance(perm_value, bool) and perm_value:
-                        if isinstance(user_right_permissions, dict) and user_right_permissions.get(perm_key):
-                            continue
-                        raise HTTPException(
-                            status_code=403,
-                            detail=f"You cannot grant a role the '{perm_key}' permission for '{right_key}' as you don't have this permission yourself",
-                        )
+        if user_role and user_role.rights and isinstance(user_role.rights, dict):
+            exceeding = first_exceeding(new_rights, user_role.rights, by_admin=user_role.id == ADMIN_ROLE_ID)
+            if exceeding:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"You cannot grant a role the '{exceeding[1]}' permission for '{exceeding[0]}' as you don't have this permission yourself",
+                )
+
+    # Complete the role object
+    role.update_date = str(datetime.now())
+
+    # Update the role with the new data
+    for key, value in update_data.items():
+        if value is not None:
+            setattr(role, key, value)
 
     # Enforce the admin-seat cap if this update turns on dashboard access for a
     # role members already hold (bulk promotion the per-assignment gate misses).

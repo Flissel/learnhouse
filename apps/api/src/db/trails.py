@@ -1,6 +1,6 @@
 from typing import Optional
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import Column, ForeignKey, Index, Integer
+from sqlalchemy import Column, ForeignKey, Index, Integer, UniqueConstraint
 from sqlmodel import Field, SQLModel
 from src.db.trail_runs import TrailRunRead
 
@@ -17,6 +17,8 @@ class TrailBase(SQLModel):
 class Trail(TrailBase, table=True):
     __table_args__ = (
         Index("ix_trail_user_org", "user_id", "org_id"),
+        # One trail per person and provider; concurrent first requests created two.
+        UniqueConstraint("user_id", "org_id", name="uq_trail_user_org"),
     )
     id: Optional[int] = Field(default=None, primary_key=True)
     org_id: int = Field(

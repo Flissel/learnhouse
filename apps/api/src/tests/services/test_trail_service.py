@@ -370,7 +370,7 @@ class TestTrailService:
         assert mock_webhooks.await_count == 1
 
     @pytest.mark.asyncio
-    async def test_add_course_to_trail_rejects_missing_trail(
+    async def test_add_course_to_trail_creates_missing_trail(
         self, db, org, admin_user, mock_request
     ):
         course = await _make_course(
@@ -381,15 +381,22 @@ class TestTrailService:
             name="Course Without Trail",
         )
 
-        with pytest.raises(HTTPException) as exc_info:
-            await add_course_to_trail(
+        with patch(
+            "src.services.trail.trail.track",
+            new_callable=AsyncMock,
+        ), patch(
+            "src.services.trail.trail.dispatch_webhooks",
+            new_callable=AsyncMock,
+        ):
+            result = await add_course_to_trail(
                 mock_request,
                 admin_user,
                 course.course_uuid,
                 db,
             )
 
-        assert exc_info.value.status_code == 404
+        assert result.org_id == org.id
+        assert [run.course_id for run in result.runs] == [course.id]
 
     @pytest.mark.asyncio
     async def test_remove_course_from_trail_deletes_course_steps_and_checks_missing_trail(

@@ -1,11 +1,13 @@
 import { useCourse, useCourseDispatch } from '@components/Contexts/CourseContext'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 import { useOrg } from '@components/Contexts/OrgContext'
+import { isOrgAdminFromSession } from '@components/Hooks/useAdminStatus'
 import ConfirmationModal from '@components/Objects/StyledElements/ConfirmationModal/ConfirmationModal'
 import { bulkAddContributors, bulkRemoveContributors, editContributor, getCourseContributors } from '@services/courses/courses'
 import { searchOrgContent } from '@services/search/search'
 import { Check, ChevronDown, Search, UserPen, Users } from 'lucide-react'
 import React, { useEffect, useState } from 'react'
+import { detailText } from '@services/utils/ts/requests'
 import toast from 'react-hot-toast'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
@@ -73,6 +75,14 @@ interface BulkAddResponse {
     }[];
 }
 
+/** The levels offered; who leads the course is for admins of its org only, the API refuses the rest. */
+export const waehlbareArten = (darfLeitung: boolean): ContributorRole[] =>
+    darfLeitung ? ['CONTRIBUTOR', 'MAINTAINER', 'REPORTER'] : ['CONTRIBUTOR', 'REPORTER'];
+
+/** Whether an entry cannot be changed or removed by this person. */
+export const eintragGesperrt = (art: ContributorRole, darfLeitung: boolean): boolean =>
+    art === 'CREATOR' || (art === 'MAINTAINER' && !darfLeitung);
+
 // Helper function for date formatting
 const formatDate = (dateString: string) => {
     const date = new Date(dateString);
@@ -91,6 +101,7 @@ function EditCourseContributors(_props: EditCourseContributorsProps) {
     const { isLoading, courseStructure } = course as any;
     const dispatchCourse = useCourseDispatch() as any;
     const org = useOrg() as any;
+    const darfLeitung = isOrgAdminFromSession(session, courseStructure?.org_id ?? org?.id);
 
     const queryClient = useQueryClient()
 
@@ -103,8 +114,7 @@ function EditCourseContributors(_props: EditCourseContributorsProps) {
         queryFn: async () => {
             const res = await getCourseContributors(courseStructure!.course_uuid, access_token)
             if (!res.success) {
-                const detail = typeof res.data?.detail === 'string' ? res.data.detail : undefined
-                throw new Error(detail ?? 'Failed to load contributors')
+                throw new Error(detailText(res.data?.detail) ?? 'Failed to load contributors')
             }
             return (Array.isArray(res.data) ? res.data : []) as Contributor[]
         },
@@ -120,11 +130,11 @@ function EditCourseContributors(_props: EditCourseContributorsProps) {
     const [selectedContributors, setSelectedContributors] = useState<string[]>([]);
 
     // Derived during render: the master checkbox is checked when every
-    // non-creator contributor is currently selected (and there is at least one).
-    const nonCreatorContributors = (Array.isArray(contributors) ? contributors : []).filter(c => c.authorship !== 'CREATOR');
+    // contributor open to changes is currently selected (and there is at least one).
+    const changeableContributors = (Array.isArray(contributors) ? contributors : []).filter(c => !eintragGesperrt(c.authorship, darfLeitung));
     const masterCheckboxChecked =
-        nonCreatorContributors.length > 0 &&
-        selectedContributors.length === nonCreatorContributors.length;
+        changeableContributors.length > 0 &&
+        selectedContributors.length === changeableContributors.length;
 
     // The "open to contributors" flag is owned by the course store; read it
     // directly so the UI always mirrors the canonical course structure.
@@ -242,7 +252,7 @@ function EditCourseContributors(_props: EditCourseContributorsProps) {
                 toast.success(res.data.detail || t('dashboard.courses.contributors.toasts.update_success'));
                 queryClient.invalidateQueries({ queryKey: queryKeys.courses.contributors(courseStructure.course_uuid) });
             } else {
-                toast.error(t('dashboard.courses.contributors.toasts.update_error', { detail: res.data?.detail || t('dashboard.courses.contributors.toasts.update_failed') }));
+                toast.error(t('dashboard.courses.contributors.toasts.update_error', { detail: detailText(res.data?.detail) ?? t('dashboard.courses.contributors.toasts.update_failed') }));
             }
         } catch (_error) {
             toast.error(t('dashboard.courses.contributors.toasts.update_failed'));
@@ -255,17 +265,17 @@ function EditCourseContributors(_props: EditCourseContributorsProps) {
                 <Button
                     variant="outline"
                     className="w-[200px] justify-between"
-                    disabled={contributor.authorship === 'CREATOR'}
+                    disabled={eintragGesperrt(contributor.authorship, darfLeitung)}
                 >
                     {t(`dashboard.courses.contributors.roles.${contributor.authorship.toLowerCase()}`)}
                     <ChevronDown className="ms-2 h-4 w-4 text-muted-foreground" />
                 </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-[200px]">
-                {['CONTRIBUTOR', 'MAINTAINER', 'REPORTER'].map((role) => (
+                {waehlbareArten(darfLeitung).map((role) => (
                     <DropdownMenuItem
                         key={role}
-                        onClick={() => updateContributor(contributor.user_id, { authorship: role as ContributorRole })}
+                        onClick={() => updateContributor(contributor.user_id, { authorship: role })}
                         className="justify-between"
                     >
                         {t(`dashboard.courses.contributors.roles.${role.toLowerCase()}`)}
@@ -282,7 +292,7 @@ function EditCourseContributors(_props: EditCourseContributorsProps) {
                 <Button
                     variant="outline"
                     className={`w-[200px] justify-between ${getStatusStyle(contributor.authorship_status)}`}
-                    disabled={contributor.authorship === 'CREATOR'}
+                    disabled={eintragGesperrt(contributor.authorship, darfLeitung)}
                 >
                     {t(`dashboard.courses.contributors.statuses.${contributor.authorship_status.toLowerCase()}`)}
                     <ChevronDown className="ms-2 h-4 w-4" />
@@ -626,9 +636,8 @@ function EditCourseContributors(_props: EditCourseContributorsProps) {
                                                         onChange={(e) => {
                                                             if (contributors) {
                                                                 if (e.target.checked) {
-                                                                    // Select all non-creator contributors
                                                                     setSelectedContributors(
-                                                                        nonCreatorContributors.map(c => c.user_id)
+                                                                        changeableContributors.map(c => c.user_id)
                                                                     );
                                                                 } else {
                                                                     setSelectedContributors([]);
@@ -651,7 +660,7 @@ function EditCourseContributors(_props: EditCourseContributorsProps) {
                                             {sortContributors(contributors)?.map((contributor) => (
                                                 <TableRow 
                                                     key={`${contributor.user_id}-${contributor.id}`}
-                                                    className={`${selectedContributors.includes(contributor.user_id) ? 'bg-gray-50' : ''} ${contributor.authorship !== 'CREATOR' ? 'cursor-pointer hover:bg-gray-50' : ''}`}
+                                                    className={`${selectedContributors.includes(contributor.user_id) ? 'bg-gray-50' : ''} ${!eintragGesperrt(contributor.authorship, darfLeitung) ? 'cursor-pointer hover:bg-gray-50' : ''}`}
                                                     onClick={(e) => {
                                                         // Don't handle click if it's on a dropdown or checkbox
                                                         if (
@@ -661,7 +670,7 @@ function EditCourseContributors(_props: EditCourseContributorsProps) {
                                                         ) {
                                                             return;
                                                         }
-                                                        if (contributor.authorship !== 'CREATOR') {
+                                                        if (!eintragGesperrt(contributor.authorship, darfLeitung)) {
                                                             handleContributorSelect(contributor.user_id);
                                                         }
                                                     }}
@@ -671,7 +680,7 @@ function EditCourseContributors(_props: EditCourseContributorsProps) {
                                                             type="checkbox"
                                                             checked={selectedContributors.includes(contributor.user_id)}
                                                             onChange={() => handleContributorSelect(contributor.user_id)}
-                                                            disabled={contributor.authorship === 'CREATOR'}
+                                                            disabled={eintragGesperrt(contributor.authorship, darfLeitung)}
                                                             className="h-4 w-4 rounded border-gray-300 text-gray-600 focus:ring-gray-500 disabled:opacity-50"
                                                         />
                                                     </TableCell>

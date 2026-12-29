@@ -48,6 +48,7 @@ from src.services.learning.werkstatt_stand import (
 )
 from src.services.learning.kurs_kennung import _COURSE_PREFIX, _course_id, _stable_uuid
 from src.services.learning.personen import ist_sichere_kennung, person_zu_actor
+from src.services.learning.sichtbarkeit import SICHT_ALLE, Sicht, sicht_von, sichten_von
 from src.services.learning.verwaltung import gruppe_person, kurse_der_person
 from src.db.user_organizations import UserOrganization
 
@@ -72,6 +73,7 @@ class CourseRead(BaseModel):
     revision: int
     review_status: str
     published: bool
+    sichtbarkeit: Sicht | None  # null: no entry, LearnHouse's own rules
 
 
 class CourseEnvelope(BaseModel):
@@ -123,6 +125,7 @@ class CreateCourseRequest(BaseModel):
     title: Annotated[str, Field(min_length=1, max_length=512)]
     description: str = ""
     about: str = ""
+    sichtbarkeit: Sicht = SICHT_ALLE
 
 
 class SourceImportRequest(BaseModel):
@@ -274,7 +277,7 @@ async def _collection_state(
     return state
 
 
-def _course_read(course: Course, state: LearningCourseState) -> CourseRead:
+def _course_read(course: Course, state: LearningCourseState, sicht: str | None) -> CourseRead:
     return CourseRead(
         course_id=_course_id(course),
         title=course.name,
@@ -282,7 +285,14 @@ def _course_read(course: Course, state: LearningCourseState) -> CourseRead:
         revision=state.revision,
         review_status=state.review_status,
         published=bool(course.published),
+        sichtbarkeit=sicht,
     )
+
+
+async def _course_envelope(
+    db_session: AsyncSession, course: Course, state: LearningCourseState
+) -> CourseEnvelope:
+    return CourseEnvelope(course=_course_read(course, state, await sicht_von(db_session, course.id)))
 
 
 async def _authorize_course(
@@ -340,10 +350,12 @@ async def list_courses(
             .limit(limit)
         )
     ).scalars().all()
+    sichten = await sichten_von(db_session, [int(course.id or 0) for course in rows])
     courses: list[CourseRead] = []
     for course in rows:
         await get_course(request, course.course_uuid, owner, db_session)
-        courses.append(_course_read(course, await _state_for_course(db_session, course)))
+        state = await _state_for_course(db_session, course)
+        courses.append(_course_read(course, state, sichten.get(course.id)))
     aggregate = await _collection_state(db_session, org_id)
     await db_session.commit()
     return CourseListEnvelope(
@@ -376,6 +388,7 @@ async def create_revisioned_course(
         ),
         owner,
         db_session,
+        sichtbarkeit=payload.sichtbarkeit,
     )
     course = await _course_by_public_id(
         db_session, _stable_uuid(created.course_uuid, _COURSE_PREFIX)
@@ -384,7 +397,7 @@ async def create_revisioned_course(
     state.revision = 1
     await _collection_state(db_session, org_id, advance=True)
     await db_session.commit()
-    return CourseEnvelope(course=_course_read(course, state))
+    return await _course_envelope(db_session, course, state)
 
 
 @router.get(
@@ -400,7 +413,7 @@ async def open_course(
     owner, _ = await _local_owner(db_session)
     course = await _course_by_public_id(db_session, course_id)
     await get_course(request, course.course_uuid, owner, db_session)
-    return CourseEnvelope(course=_course_read(course, await _state_for_course(db_session, course)))
+    return await _course_envelope(db_session, course, await _state_for_course(db_session, course))
 
 
 @router.post(
@@ -599,7 +612,7 @@ async def review_course(
     state.review_status = payload.review
     await _collection_state(db_session, org_id, advance=True)
     await db_session.commit()
-    return CourseEnvelope(course=_course_read(course, state))
+    return await _course_envelope(db_session, course, state)
 
 
 @router.post(
@@ -632,7 +645,7 @@ async def publish_course(
             activity.published = True
     await _collection_state(db_session, org_id, advance=True)
     await db_session.commit()
-    return CourseEnvelope(course=_course_read(course, state))
+    return await _course_envelope(db_session, course, state)
 
 
 @router.get(
@@ -740,7 +753,7 @@ async def get_person_kurse(
     if mitglied is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
     kurse = await kurse_der_person(request, db_session, person)
-    return PersonKurseRead(kurse=[PersonKursRead(course_id=k.course_id, titel=k.titel) for k in kurse])
+    return PersonKurseRead(kurse=[PersonKursRead(course_id=k.course_id, titel=k.titel) for k in kurse if k.course_id])
 
 
 class GruppePersonRead(BaseModel):

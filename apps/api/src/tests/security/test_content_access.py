@@ -57,6 +57,17 @@ class TestValidateContentPath:
         assert self._validate("users/user_abc/avatars/photo.jpg") is not None
 
 
+@pytest.fixture
+def kurs_lesbar(monkeypatch):
+    """Replace the course check's answer (the check itself: test_kursdateien_sichtbarkeit.py)."""
+    def setzen(allowed: bool):
+        monkeypatch.setattr(
+            "src.services.courses.datei_zugriff.check_resource_access",
+            AsyncMock(return_value=MagicMock(allowed=allowed)),
+        )
+    return setzen
+
+
 class TestCheckContentAccess:
     """Test _check_content_access in local_content.py."""
 
@@ -95,15 +106,16 @@ class TestCheckContentAccess:
         return podcast
 
     @pytest.mark.asyncio
-    async def test_public_course_activity_anonymous(self):
+    async def test_public_course_activity_anonymous(self, kurs_lesbar):
         """Anonymous users can access activity content of public courses."""
         from src.routers.local_content import _check_content_access
+        kurs_lesbar(True)
         course = self._make_course(public=True)
         db = self._make_db_session(course=course)
         # Should not raise
         await _check_content_access(
             "orgs/org1/courses/course_abc/activities/act1/video.mp4",
-            self._make_anon_user(), db
+            self._make_anon_user(), db, request=MagicMock()
         )
 
     @pytest.mark.asyncio
@@ -134,29 +146,32 @@ class TestCheckContentAccess:
         gate.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_private_course_activity_anonymous_rejected(self):
+    async def test_private_course_activity_anonymous_rejected(self, kurs_lesbar):
         """Anonymous users cannot access activity content of private courses."""
         from src.routers.local_content import _check_content_access
+        kurs_lesbar(False)
         course = self._make_course(public=False)
         db = self._make_db_session(course=course)
         with pytest.raises(HTTPException) as exc_info:
             await _check_content_access(
                 "orgs/org1/courses/course_abc/activities/act1/video.mp4",
-                self._make_anon_user(), db
+                self._make_anon_user(), db, request=MagicMock()
             )
         assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
     async def test_private_course_activity_authenticated(self):
-        """Authenticated users can access private course activity content."""
-        from src.routers.local_content import _check_content_access
-        course = self._make_course(public=False)
-        db = self._make_db_session(course=course)
-        # Should not raise
-        await _check_content_access(
-            "orgs/org1/courses/course_abc/activities/act1/video.mp4",
-            self._make_auth_user(), db
-        )
+        """For authenticated users the course and lesson in the path decide
+        (the decision itself: test_kursdateien_sichtbarkeit.py)."""
+        from unittest.mock import patch
+        import src.routers.local_content as lc
+
+        user, db, request = self._make_auth_user(), self._make_db_session(), MagicMock()
+        with patch.object(lc, "verlange_zugriff_auf_pfad", new_callable=AsyncMock) as gate:
+            await lc._check_content_access(
+                "orgs/org1/courses/course_abc/activities/act1/video.mp4", user, db, request=request
+            )
+        gate.assert_awaited_once_with(request, db, user, course_uuid="course_abc", activity_uuid="act1")
 
     @pytest.mark.asyncio
     async def test_course_not_found_anonymous_rejected(self):
@@ -303,24 +318,26 @@ class TestS3ContentAccess:
         return course
 
     @pytest.mark.asyncio
-    async def test_public_course_anonymous_allowed(self):
+    async def test_public_course_anonymous_allowed(self, kurs_lesbar):
         from src.routers.content_files import _check_content_access
+        kurs_lesbar(True)
         course = self._make_course(public=True)
         db = self._make_db_session(course=course)
         await _check_content_access(
             "orgs/org1/courses/c1/activities/a1/file.mp4",
-            self._make_anon_user(), db
+            self._make_anon_user(), db, request=MagicMock()
         )
 
     @pytest.mark.asyncio
-    async def test_private_course_anonymous_rejected(self):
+    async def test_private_course_anonymous_rejected(self, kurs_lesbar):
         from src.routers.content_files import _check_content_access
+        kurs_lesbar(False)
         course = self._make_course(public=False)
         db = self._make_db_session(course=course)
         with pytest.raises(HTTPException) as exc_info:
             await _check_content_access(
                 "orgs/org1/courses/c1/activities/a1/file.mp4",
-                self._make_anon_user(), db
+                self._make_anon_user(), db, request=MagicMock()
             )
         assert exc_info.value.status_code == 401
 

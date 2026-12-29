@@ -1,3 +1,5 @@
+import type { Person } from '@components/Contexts/LHSessionContext'
+
 export const queryKeys = {
   org: {
     detail: (slug: string) => ['org', slug] as const,
@@ -11,21 +13,38 @@ export const queryKeys = {
     apiTokens: (orgId: number) => ['org', orgId, 'apiTokens'] as const,
   },
   courses: {
+    // What a person may see differs, so every reader ends its key with the person (`usePerson`):
+    // `listFor` and `metaFor`, or the person last behind own additions. `list` and `meta` alone
+    // are the prefixes that refresh the entries of everybody.
     list: (orgSlug: string) => ['courses', orgSlug] as const,
+    listFor: (orgSlug: string, person: Person | undefined) => ['courses', orgSlug, person] as const,
+    // Lists with drafts, for managing. An entry of its own per scope, or the course page's list would answer for it.
+    mitEntwuerfen: (orgSlug: string, limit: number, person: Person | undefined) =>
+      ['courses', orgSlug, 'mitEntwuerfen', limit, person] as const,
     detail: (uuid: string) => ['course', uuid] as const,
     meta: (uuid: string) => ['course', uuid, 'meta'] as const,
+    metaFor: (uuid: string, person: Person | undefined) => ['course', uuid, 'meta', person] as const,
     contributors: (uuid: string) => ['course', uuid, 'contributors'] as const,
     updates: (uuid: string) => ['course', uuid, 'updates'] as const,
-    rights: (uuid: string) => ['course', uuid, 'rights'] as const,
+    rights: (uuid: string, person?: Person) => ['course', uuid, 'rights', ...(person === undefined ? [] : [person])] as const,
   },
   activity: {
-    detail: (uuid: string) => ['activity', uuid] as const,
+    // Read by whoever opens the lesson; without the person the prefix for refreshing, like `meta` above.
+    detail: (uuid: string, person?: Person) => ['activity', uuid, ...(person === undefined ? [] : [person])] as const,
     editorBootstrap: (uuid: string) => ['activity', uuid, 'editor-bootstrap'] as const,
     versions: (uuid: string) => ['activity', uuid, 'versions'] as const,
     state: (uuid: string) => ['activity', uuid, 'state'] as const,
   },
   trail: {
     org: (orgId: number) => ['trail', 'org', orgId] as const,
+  },
+  learning: {
+    // Below 'courses', so whatever refreshes all course lists refreshes this one too; no provider has an empty slug.
+    kursuebersicht: (userId: number | undefined) => ['courses', '', 'kursuebersicht', userId] as const,
+    // One list of a provider's administration; like the courses above, reading takes the person too.
+    verwaltung: (orgId: number, teil: 'personen' | 'kurse' | 'links') => ['verwaltung', orgId, teil] as const,
+    verwaltungFor: (orgId: number, teil: 'personen' | 'kurse' | 'links', person: Person | undefined) =>
+      ['verwaltung', orgId, teil, person] as const,
   },
   folders: {
     list: (orgId: number) => ['folders', orgId] as const,
@@ -49,10 +68,12 @@ export const queryKeys = {
   },
   assignments: {
     list: (orgSlug: string) => ['assignments', orgSlug] as const,
-    detail: (uuid: string) => ['assignment', uuid] as const,
-    tasks: (uuid: string) => ['assignment', uuid, 'tasks'] as const,
-    submission: (uuid: string) => ['assignment', uuid, 'submission', 'me'] as const,
-    taskSubmission: (uuid: string) => ['assignment', uuid, 'task-submission', 'me'] as const,
+    // What it holds differs by person, the solutions of the tasks above all; "me" is whoever is signed in.
+    // Without the person each of these is the prefix for refreshing and patching.
+    detail: (uuid: string, person?: Person) => ['assignment', uuid, ...(person === undefined ? [] : [person])] as const,
+    tasks: (uuid: string, person?: Person) => ['assignment', uuid, 'tasks', ...(person === undefined ? [] : [person])] as const,
+    submission: (uuid: string, person?: Person) => ['assignment', uuid, 'submission', 'me', ...(person === undefined ? [] : [person])] as const,
+    taskSubmission: (uuid: string, person?: Person) => ['assignment', uuid, 'task-submission', 'me', ...(person === undefined ? [] : [person])] as const,
     analytics: (uuid: string) => ['assignment', uuid, 'analytics'] as const,
     allSubmissions: (uuid: string) => ['assignment', uuid, 'submissions'] as const,
   },

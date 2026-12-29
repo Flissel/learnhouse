@@ -7,6 +7,7 @@ from fastapi import HTTPException, FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from src.core.events.database import get_db_session
+from src.db.courses.activities import Activity, ActivitySubTypeEnum, ActivityTypeEnum
 from src.db.courses.courses import Course
 from src.db.podcasts.podcasts import Podcast
 from src.db.user_organizations import UserOrganization
@@ -78,6 +79,19 @@ class TestLocalContentRouter:
             update_date="2024-01-01",
         )
         db.add(course)
+        await db.commit()
+        db.add(
+            Activity(
+                id=10,
+                name="Lesson",
+                activity_type=ActivityTypeEnum.TYPE_VIDEO,
+                activity_sub_type=ActivitySubTypeEnum.SUBTYPE_VIDEO_HOSTED,
+                published=True,
+                org_id=org.id,
+                course_id=course.id,
+                activity_uuid="activity_x",
+            )
+        )
         await db.commit()
 
         content_root = tmp_path / "content"
@@ -246,7 +260,7 @@ class TestLocalContentRouter:
         assert missing_file_response.status_code == 404
 
     async def test_helper_branches_and_missing_file_routes(
-        self, client, db, org, course, regular_user, anonymous_user, tmp_path
+        self, client, db, org, course, activity, regular_user, anonymous_user, mock_request, tmp_path
     ):
         from src.routers import local_content
 
@@ -277,6 +291,19 @@ class TestLocalContentRouter:
                 update_date="2024-01-01",
             )
             db.add(private_course)
+            await db.commit()
+            db.add(
+                Activity(
+                    id=50,
+                    name="Lesson",
+                    activity_type=ActivityTypeEnum.TYPE_VIDEO,
+                    activity_sub_type=ActivitySubTypeEnum.SUBTYPE_VIDEO_HOSTED,
+                    published=True,
+                    org_id=org.id,
+                    course_id=private_course.id,
+                    activity_uuid="activity_private",
+                )
+            )
             await db.commit()
 
             public_podcast = Podcast(
@@ -310,8 +337,9 @@ class TestLocalContentRouter:
                     "orgs/org_test/courses/course_test/activities/activity_test/file.txt",
                     anonymous_user,
                     db,
+                    request=mock_request,
                 )
-                is None
+                == "public, max-age=86400"
             )
             assert (
                 await local_content._check_content_access(
@@ -319,38 +347,42 @@ class TestLocalContentRouter:
                     anonymous_user,
                     db,
                 )
-                is None
+                == "public, max-age=86400"
             )
             assert (
                 await local_content._check_content_access(
                     "orgs/org_test/courses/course_test/activities/activity_test/file.txt",
                     regular_user,
                     db,
+                    request=mock_request,
                 )
-            ) is None
+            ) == "public, max-age=86400"
 
             assert (
                 await local_content._check_content_access(
-                    "orgs/org_test/courses/course_private_router/activities/activity_test/file.txt",
-                    APITokenUser(org_id=org.id, created_by_user_id=1),
+                    "orgs/org_test/courses/course_private_router/activities/activity_private/file.txt",
+                    APITokenUser(org_id=org.id, created_by_user_id=1, rights={"courses": {"action_read": True}}),
                     db,
+                    request=mock_request,
                 )
-                is None
+                == "private, max-age=86400"
             )
 
             with pytest.raises(HTTPException) as token_course_exc:
                 await local_content._check_content_access(
-                    "orgs/org_test/courses/course_private_router/activities/activity_test/file.txt",
+                    "orgs/org_test/courses/course_private_router/activities/activity_private/file.txt",
                     APITokenUser(org_id=999, created_by_user_id=1),
                     db,
+                    request=mock_request,
                 )
             assert token_course_exc.value.status_code == 403
 
             with pytest.raises(HTTPException) as anon_course_exc:
                 await local_content._check_content_access(
-                    "orgs/org_test/courses/course_private_router/activities/activity_test/file.txt",
+                    "orgs/org_test/courses/course_private_router/activities/activity_private/file.txt",
                     anonymous_user,
                     db,
+                    request=mock_request,
                 )
             assert anon_course_exc.value.status_code == 401
 
@@ -371,6 +403,7 @@ class TestLocalContentRouter:
                     "orgs/org_test/courses/missing/activities/activity_test/file.txt",
                     regular_user,
                     db,
+                    request=mock_request,
                 )
             assert missing_course_exc.value.status_code == 403
 
@@ -391,7 +424,7 @@ class TestLocalContentRouter:
             assert podcast_member_exc.value.status_code == 403
 
             missing_response = await client.get(
-                "/content/orgs/org_test/courses/course_private_router/activities/activity_test/missing.txt"
+                "/content/orgs/org_test/courses/course_private_router/activities/activity_private/missing.txt"
             )
             invalid_response = await client.get("/content/%2E%2E/escape.txt")
             head_missing_response = await client.head(

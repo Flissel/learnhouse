@@ -3,6 +3,7 @@ import base64
 import io
 import logging
 import os
+import posixpath
 import re
 import zipfile
 
@@ -18,6 +19,12 @@ from src.core.events.database import get_db_session
 from src.db.users import APITokenUser, PublicUser
 from src.security.auth import get_authenticated_user
 from src.security.rbac.rbac import authorization_verify_based_on_roles_and_authorship
+from src.security.submission_file_access import (
+    enforce_submission_file_access,
+    is_submission_file,
+)
+from src.services.courses.datei_zugriff import verlange_zugriff_auf_pfad
+from src.services.courses.uebungsdatenbank import UEBUNGSDATENBANK_PFAD
 from src.services.utils.upload_content import upload_file
 
 logger = logging.getLogger(__name__)
@@ -134,23 +141,43 @@ def _validate_storage_path(file_path: str) -> str:
     return full_path
 
 
-def _course_uuid_from_sqlite_path(file_path: str) -> str:
+def _deny_api_token(current_user: Union[PublicUser, APITokenUser]) -> None:
     """
-    Extract the course_uuid from a sqlite storage path so we can run an RBAC
-    check before the file is read into the Judge0 sandbox.
+    API tokens are not permitted here — code execution / sqlite upload are
+    interactive features tied to an authenticated user's course access.
+    """
+    if isinstance(current_user, APITokenUser):
+        raise HTTPException(
+            status_code=403,
+            detail="API tokens cannot use code execution or playground uploads",
+        )
 
-    Expected layout: ``orgs/{org_uuid}/courses/{course_uuid}/activities/...``
+
+async def _require_sqlite_file_access(
+    request: Request,
+    current_user: Union[PublicUser, APITokenUser],
+    file_path: str,
+    db_session: AsyncSession,
+) -> str:
+    """Return the cleaned path of an exercise database the caller may use.
+
+    Read that path, not the one from the request, so that the file read is the
+    file checked. Only what ``/upload-sqlite`` stores is accepted: a lesson also
+    holds other files, among them the submissions of its learners.
     """
-    parts = file_path.replace('\\', '/').strip('/').split('/')
-    if len(parts) < 4 or parts[0] != 'orgs' or parts[2] != 'courses':
+    _deny_api_token(current_user)
+    path = posixpath.normpath(_validate_storage_path(file_path).removeprefix("content/"))
+    parts = path.split("/")
+    if is_submission_file(parts):
+        await enforce_submission_file_access(parts, current_user, db_session, request)
+    match = UEBUNGSDATENBANK_PFAD.fullmatch(path)
+    if not match:
         raise HTTPException(
             status_code=400,
-            detail="sqlite_db_path must reference a course under orgs/{org_uuid}/courses/{course_uuid}/...",
+            detail="sqlite_db_path must reference a database uploaded for a code playground block",
         )
-    course_uuid = parts[3]
-    if not course_uuid.startswith('course_'):
-        raise HTTPException(status_code=400, detail="Invalid course_uuid in sqlite_db_path")
-    return course_uuid
+    await verlange_zugriff_auf_pfad(request, db_session, current_user, match["course"], match["activity"])
+    return path
 
 
 async def _require_course_access(
@@ -160,17 +187,8 @@ async def _require_course_access(
     action: str,
     db_session: AsyncSession,
 ) -> None:
-    """
-    Verify the caller has the requested RBAC action on the given course.
-
-    API tokens are not permitted here — code execution / sqlite upload are
-    interactive features tied to an authenticated user's course access.
-    """
-    if isinstance(current_user, APITokenUser):
-        raise HTTPException(
-            status_code=403,
-            detail="API tokens cannot use code execution or playground uploads",
-        )
+    """Verify the caller has the requested RBAC action on the given course."""
+    _deny_api_token(current_user)
     await authorization_verify_based_on_roles_and_authorship(
         request, current_user.id, action, course_uuid, db_session
     )
@@ -286,11 +304,9 @@ async def execute_code(
         zip_files = [{"name": f.name, "content": f.content} for f in body.additional_files]
 
     if language_id == SQL_LANGUAGE_ID and body.sqlite_db_path:
-        # Authorize: caller must have read access to the course that owns the sqlite file.
-        course_uuid = _course_uuid_from_sqlite_path(body.sqlite_db_path)
-        await _require_course_access(request, current_user, course_uuid, "read", db_session)
+        sqlite_path = await _require_sqlite_file_access(request, current_user, body.sqlite_db_path, db_session)
 
-        db_bytes = _read_storage_file(body.sqlite_db_path)
+        db_bytes = _read_storage_file(sqlite_path)
         language_id = PYTHON3_LANGUAGE_ID
         source_code = _wrap_sql_in_python(body.source_code)
         additional_files_b64 = _make_additional_files_zip(db_bytes=db_bytes, text_files=zip_files)
@@ -339,11 +355,9 @@ async def execute_batch(
         zip_files = [{"name": f.name, "content": f.content} for f in body.additional_files]
 
     if language_id == SQL_LANGUAGE_ID and body.sqlite_db_path:
-        # Authorize: caller must have read access to the course that owns the sqlite file.
-        course_uuid = _course_uuid_from_sqlite_path(body.sqlite_db_path)
-        await _require_course_access(request, current_user, course_uuid, "read", db_session)
+        sqlite_path = await _require_sqlite_file_access(request, current_user, body.sqlite_db_path, db_session)
 
-        db_bytes = _read_storage_file(body.sqlite_db_path)
+        db_bytes = _read_storage_file(sqlite_path)
         language_id = PYTHON3_LANGUAGE_ID
         source_code = _wrap_sql_in_python(body.source_code)
         additional_files_b64 = _make_additional_files_zip(db_bytes=db_bytes, text_files=zip_files)

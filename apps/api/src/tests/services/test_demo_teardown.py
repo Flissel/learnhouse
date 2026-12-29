@@ -72,6 +72,8 @@ _SET_NULL_ALLOWED = {
     # The demo state row deliberately outlives its organization so the next
     # provision can read last_error and bundle_version off it.
     ("demo_state", "org_id"),
+    # Losing the row would put the course back to its former visibility.
+    ("learning_kurs_sicht", "geaendert_von"),
 }
 
 

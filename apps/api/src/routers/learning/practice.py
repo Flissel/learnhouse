@@ -33,6 +33,7 @@ from src.routers.learning.service import (
 )
 from src.security.auth import get_current_user
 from src.security.rbac import AccessAction
+from src.services.learning.besuch import besuch_merken
 from src.services.learning.personen import KennungVergeben, _org_of, actor_von, learner_id  # noqa: F401
 
 router = APIRouter()
@@ -196,13 +197,15 @@ async def start_session(
     await _authorize_course(request, db_session, user, course, AccessAction.READ)
     state = await _state_for_course(db_session, course)
     blueprint = {"max_attempts": 20} if payload.mode == "training" else {"item_count": 10}
-    return await _call("learning_session_start", {
+    started = await _call("learning_session_start", {
         "event_type": "learning.session.start",
         "actor": actor,
         "course_id": str(UUID(course.course_uuid.removeprefix("course_"))),
         "payload": {"course_revision": state.revision, "mode": payload.mode, "blueprint": blueprint,
                     "herkunft": _HERKUNFT},
     }, write=True, fresh=True)
+    await besuch_merken(db_session, user.id, course.course_uuid)
+    return started
 
 
 @router.post("/practice/sessions/resume")
@@ -212,18 +215,23 @@ async def resume_session(
     current_user: PublicUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    """The person's active session for the course, or ``result.session = null``. Read-only."""
+    """The person's active session for the course, or ``result.session = null``. Read-only in Learning.
+
+    The learning page asks for every course it shows, so only an actual session counts as a visit."""
     user = _person(current_user)
     actor = await _actor(db_session, user)
     course = await _course_by_public_id(db_session, payload.course_id.removeprefix("course_"))
     await _authorize_course(request, db_session, user, course, AccessAction.READ)
     state = await _state_for_course(db_session, course)
-    return await _call("learning_session_resume", {
+    resumed = await _call("learning_session_resume", {
         "event_type": "learning.session.resume",
         "actor": actor,
         "course_id": str(UUID(course.course_uuid.removeprefix("course_"))),
         "payload": {"course_revision": state.revision, "herkunft": _HERKUNFT},
     }, write=False)
+    if resumed["result"].get("session"):
+        await besuch_merken(db_session, user.id, course.course_uuid)
+    return resumed
 
 
 @router.get("/practice/sessions/{session_id}")

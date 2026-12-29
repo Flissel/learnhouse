@@ -96,7 +96,8 @@ async def export_courses_batch(
                 detail=f"Course not found: {course_uuid}",
             )
 
-        await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+        # The package holds everything, unpublished and locked lessons included.
+        await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.UPDATE)
 
         if org is None:
             org_statement = select(Organization).where(Organization.id == course.org_id)

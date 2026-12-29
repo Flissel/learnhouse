@@ -215,6 +215,8 @@ export async function getActivityWithAuthHeader(
     RequestBodyWithAuthHeader('GET', null, next, access_token || undefined)
   )
   const res = await result.json()
+  // Drafts and unknown lessons answer alike; the lesson page has to tell this from a loaded lesson.
+  if (result.status === 404) return { ...res, nicht_gefunden: true }
   return res
 }
 
@@ -378,7 +380,7 @@ export async function getActivityState(
     `${getAPIUrl()}activities/${activity_uuid}/state`,
     RequestBodyWithAuthHeader('GET', null, null, access_token)
   )
-  const res = await result.json()
+  const res = await getResponseMetadata(result)
   return res
 }
 

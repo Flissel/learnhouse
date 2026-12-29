@@ -1,5 +1,5 @@
 'use client';
-import { useLHSession } from '@components/Contexts/LHSessionContext';
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext';
 import { useOrg } from '@components/Contexts/OrgContext';
 import { Breadcrumbs } from '@components/Objects/Breadcrumbs/Breadcrumbs'
 import { getUriWithOrg } from '@services/config/config';
@@ -80,8 +80,9 @@ function AssignmentsHome() {
     queryClient.invalidateQueries({ queryKey: queryKeys.courses.list(org?.slug ?? '') });
   };
 
+  const person = usePerson();
   const { data: courses } = useQuery({
-    queryKey: queryKeys.courses.list(org?.slug ?? ''),
+    queryKey: queryKeys.courses.mitEntwuerfen(org?.slug ?? '', 100, person),
     queryFn: () => getOrgCourses(org.slug, {}, access_token, true),
     enabled: !!(org?.slug && access_token),
     staleTime: 60_000,

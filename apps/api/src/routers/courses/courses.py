@@ -39,6 +39,7 @@ from src.services.courses.courses import (
     get_course_user_rights,
     clone_course,
 )
+from src.services.learning.sichtbarkeit import SICHT_ALLE, Sicht
 from src.services.courses.updates import (
     create_update,
     delete_update,
@@ -129,11 +130,11 @@ def _validated_export_path(zip_path: str) -> str:
     description=(
         "Export multiple courses (up to 20 per request) as a single ZIP archive. "
         "All specified courses must belong to the same organization and the caller "
-        "must have read access to each course."
+        "must be allowed to update each course."
     ),
     responses={
         200: {"description": "ZIP archive containing the exported courses", "content": {"application/zip": {}}},
-        403: {"description": "User lacks read permission on one of the courses"},
+        403: {"description": "User lacks update permission on one of the courses"},
         404: {"description": "One or more of the requested courses was not found"},
         422: {"description": "Validation error (empty list or more than 20 courses requested)"},
     },
@@ -156,7 +157,7 @@ async def api_export_courses_batch(
     ```
 
     **Required Permissions:**
-    - Read access to all specified courses
+    - Update access to all specified courses
     - All courses must belong to the same organization
     """
     from datetime import datetime
@@ -306,6 +307,7 @@ async def api_create_course(
     about: str = Form(),
     thumbnail_type: ThumbnailType = Form(default=ThumbnailType.IMAGE),
     extra_metadata: Optional[str] = Form(default=None),
+    sichtbarkeit: Sicht = Form(default=SICHT_ALLE),
     current_user: PublicUser = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_db_session),
     thumbnail: UploadFile | None = None,
@@ -337,7 +339,8 @@ async def api_create_course(
         extra_metadata=parsed_metadata,
     )
     return await create_course(
-        request, org_id, course, current_user, db_session, thumbnail, thumbnail_type
+        request, org_id, course, current_user, db_session, thumbnail, thumbnail_type,
+        sichtbarkeit=sichtbarkeit,
     )
 
 
@@ -622,7 +625,7 @@ async def api_delete_course(
     ),
     responses={
         200: {"description": "Cloned course", "model": CourseRead},
-        403: {"description": "User lacks read access to the source course or cannot create courses"},
+        403: {"description": "User lacks update access to the source course or cannot create courses"},
         404: {"description": "Source course not found"},
     },
 )
@@ -647,9 +650,10 @@ async def api_clone_course(
     - Have "(Copy)" appended to the name
     - Be set to private (public=False) by default
     - Have the current user as the creator
+    - Keep the visibility and user groups of a restricted course, and the locks inside it
 
     **Required Permissions:**
-    - Read access to the source course
+    - Update access to the source course
     - Create permission for courses in the organization
     """
     return await clone_course(request, course_uuid, current_user, db_session)
@@ -664,7 +668,7 @@ async def api_clone_course(
     ),
     responses={
         200: {"description": "ZIP archive containing the exported course", "content": {"application/zip": {}}},
-        403: {"description": "User lacks read access to the course"},
+        403: {"description": "User lacks permission to update the course"},
         404: {"description": "Course not found"},
     },
 )
@@ -689,7 +693,7 @@ async def api_export_course(
     into any LearnHouse instance.
 
     **Required Permissions:**
-    - Read access to the course
+    - Update access to the course
     """
     from datetime import datetime
 

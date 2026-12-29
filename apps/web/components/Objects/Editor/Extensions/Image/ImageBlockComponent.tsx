@@ -119,7 +119,7 @@ function ImageBlockComponent(props: any) {
     if (!fileId) return;
 
     const imageUrl = getActivityBlockMediaDirectory(
-      org?.org_uuid,
+      course?.courseStructure?.org_uuid ?? org?.org_uuid,
       course?.courseStructure?.course_uuid,
       blockObject.content.activity_uuid || props.extension.options.activity.activity_uuid,
       blockObject.block_uuid,
@@ -150,7 +150,7 @@ function ImageBlockComponent(props: any) {
   };
 
   const uploadedImageUrl = blockObject ? getActivityBlockMediaDirectory(
-    org?.org_uuid,
+    course?.courseStructure?.org_uuid ?? org?.org_uuid,
     course?.courseStructure?.course_uuid,
     blockObject.content.activity_uuid || props.extension.options.activity.activity_uuid,
     blockObject.block_uuid,

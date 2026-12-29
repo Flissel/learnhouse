@@ -469,8 +469,8 @@ function TaskCodeObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskCod
       // a silent auto-save. Patching the cached entry in place (no refetch)
       // avoids the stale-hydration bug: a remount that reads the batch would
       // otherwise get the pre-save submission and overwrite the newer code.
-      queryClient.setQueryData(
-        queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid),
+      queryClient.setQueriesData(
+        { queryKey: queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid) },
         (old: any) => (old ? { ...old, [assignmentTaskUUID]: res.data } : old)
       )
       if (!opts?.silent) {

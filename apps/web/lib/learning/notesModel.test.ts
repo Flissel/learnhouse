@@ -28,7 +28,7 @@ describe('notesModel', () => {
     expect(model.byCourse.map((c) => c.courseId)).toEqual(['c-1', 'c-2'])
     expect(model.byCourse[0].title).toBe('Claude Code im Terminal einrichten')
     expect(model.byCourse[0].notes.map((n) => n.id)).toEqual(['new', 'old'])
-    expect(model.byCourse[1].title).toBe('Kurs c-2')
+    expect(model.byCourse[1].title).toBe('Kurs nicht verfügbar')
     expect(model.total).toBe(3)
   })
 

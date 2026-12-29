@@ -42,7 +42,7 @@ class TestRagChatOwnership:
         )
 
     async def test_foreign_chat_session_raises_404(self):
-        course = SimpleNamespace(id=1, org_id=10)
+        course = SimpleNamespace(id=1, org_id=10, course_uuid="course_1")
         db = _db_with_course(course, org_config=None)
         current_user = MagicMock()
 
@@ -66,7 +66,7 @@ class TestRagChatOwnership:
         belongs.assert_called_once_with("chat_foreign", 1)
 
     async def test_owned_chat_session_proceeds(self):
-        course = SimpleNamespace(id=1, org_id=10)
+        course = SimpleNamespace(id=1, org_id=10, course_uuid="course_1")
         db = _db_with_course(course, org_config=None)
         current_user = MagicMock()
 
@@ -102,7 +102,7 @@ class TestRagChatOwnership:
 
     async def test_new_session_skips_ownership_check(self):
         """aichat_uuid None -> is_new_session True -> ownership check skipped."""
-        course = SimpleNamespace(id=1, org_id=10)
+        course = SimpleNamespace(id=1, org_id=10, course_uuid="course_1")
         db = _db_with_course(course, org_config=None)
         current_user = MagicMock()
 
@@ -148,4 +148,12 @@ def _skip_org_mfa_policy():
     src/tests/security/test_mfa_org_policy.py.
     """
     with patch.object(rag_router, "enforce_org_mfa", new=AsyncMock(return_value=None)):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _course_is_readable():
+    """Same reason: access to the course is covered in src/tests/learning/test_sperre_aufgaben_chat.py."""
+    with patch.object(rag_router, "check_resource_access", new=AsyncMock()), \
+         patch.object(rag_router, "readable_and_withheld_activity_ids", new=AsyncMock(return_value=({1}, set()))):
         yield

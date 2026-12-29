@@ -1,8 +1,11 @@
 'use client'
 import { useOrgMembership } from '@components/Contexts/OrgContext'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useCourseMeta } from '@/hooks/queries/useCourses'
+import { beitrittAnbieten } from '@/lib/learning/beitritt'
 import { getUriWithOrg } from '@services/config/config'
 import { UserPlus } from 'lucide-react'
+import { useParams } from 'next/navigation'
 import React, { createContext, useContext } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -17,10 +20,14 @@ export function useJoinBannerVisible() {
 }
 
 export function OrgJoinBannerProvider({ children }: { children: React.ReactNode }) {
-  const { isUserPartOfTheOrg } = useOrgMembership()
-  const session = useLHSession() as any
+  const { org } = useOrgMembership()
+  const session = useLHSession()
+  const courseuuid = useParams()?.courseuuid
 
-  const shouldShow = session.status === 'authenticated' && !isUserPartOfTheOrg
+  // On course pages the course decides, as it does for its actions; until it is there, no banner.
+  const notMember = beitrittAnbieten(session, org?.id)
+  const { data: course, isLoading } = useCourseMeta(notMember && typeof courseuuid === 'string' ? courseuuid : '')
+  const shouldShow = notMember && !isLoading && beitrittAnbieten(session, org?.id, course)
 
   return (
     <JoinBannerContext.Provider value={{ isVisible: shouldShow }}>
@@ -31,13 +38,10 @@ export function OrgJoinBannerProvider({ children }: { children: React.ReactNode 
 
 export function OrgJoinBanner() {
   const { t } = useTranslation()
-  const { org, isUserPartOfTheOrg, orgslug } = useOrgMembership()
-  const session = useLHSession() as any
+  const { org, orgslug } = useOrgMembership()
+  const { isVisible } = useJoinBannerVisible()
 
-  // Only show banner for authenticated users who are not part of the org
-  if (session.status !== 'authenticated' || isUserPartOfTheOrg) {
-    return null
-  }
+  if (!isVisible) return null
 
   return (
     <div

@@ -368,11 +368,11 @@ function PreviewBody({ activity }: { activity: any }) {
 
   const rendererCtx: RendererCtx = useMemo(
     () => ({
-      orgUuid: org?.org_uuid,
+      orgUuid: course?.courseStructure?.org_uuid ?? org?.org_uuid,
       courseUuid: course?.courseStructure?.course_uuid,
       activityUuid: activity?.activity_uuid,
     }),
-    [org?.org_uuid, course?.courseStructure?.course_uuid, activity?.activity_uuid],
+    [org?.org_uuid, course?.courseStructure?.org_uuid, course?.courseStructure?.course_uuid, activity?.activity_uuid],
   )
 
   if (type === 'TYPE_DYNAMIC' && sub === 'SUBTYPE_DYNAMIC_MARKDOWN') {

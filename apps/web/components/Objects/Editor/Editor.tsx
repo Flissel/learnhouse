@@ -98,7 +98,7 @@ interface EditorProps {
   course: any
   org: any
   session: any
-  setContent: (_content: any, _forceOverwrite?: boolean) => Promise<any>
+  setContent: (_content: any, _forceOverwrite?: boolean, _trotzdem?: () => void) => Promise<any>
   checkForConflicts: () => Promise<ConflictInfo | null>
   fetchRemoteContent: () => Promise<any>
   localVersion: number
@@ -329,6 +329,8 @@ function Editor(props: EditorProps) {
     }
   }, [props.checkForConflicts, isCheckingConflict])
 
+  const handleSaveRef = React.useRef<(_forceOverwrite?: boolean) => Promise<void>>(undefined)
+
   // Handler for save with conflict awareness
   const handleSave = React.useCallback(async (forceOverwrite: boolean = false) => {
     if (!editor) return
@@ -340,7 +342,7 @@ function Editor(props: EditorProps) {
     }
 
     const currentContent = editor.getJSON()
-    const result = await props.setContent(currentContent, forceOverwrite)
+    const result = await props.setContent(currentContent, forceOverwrite, () => handleSaveRef.current?.(true))
 
     // If save was successful, clear conflict info
     if (!result?.hasConflict) {
@@ -351,6 +353,8 @@ function Editor(props: EditorProps) {
       markEditorContentSaved(currentContent)
     }
   }, [editor, conflictInfo, props.setContent, markEditorContentSaved])
+
+  React.useEffect(() => { handleSaveRef.current = handleSave }, [handleSave])
 
   // Cmd+S / Ctrl+S → save. The save handler shows its own toast.
   React.useEffect(() => {

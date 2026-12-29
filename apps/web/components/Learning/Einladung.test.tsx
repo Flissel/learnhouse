@@ -63,6 +63,10 @@ describe('Einladungsseite', () => {
     expect(html).not.toContain('Konto anlegen')
   })
 
+  test('ein Kursleiter-Link nennt die Rolle wie die Verwaltung', () => {
+    expect(render({ zustand: { art: 'bereit', info: { ...info, art: 'kursleiter' } } })).toContain('Sie sind als Kursleiter (Anbieter) für Anbieter A eingeladen.')
+  })
+
   test('nicht angemeldet: Formular "Konto anlegen" und Link zum Login mit Rücksprung', () => {
     const html = render({ angemeldet: false })
 

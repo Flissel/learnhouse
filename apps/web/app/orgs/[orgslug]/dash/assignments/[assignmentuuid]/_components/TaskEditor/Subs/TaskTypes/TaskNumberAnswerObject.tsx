@@ -241,8 +241,8 @@ function TaskNumberAnswerObject({
       // Patching (rather than invalidating) avoids a refetch on every ~1s
       // silent auto-save.
       const taskUUID = assignmentTaskUUID
-      queryClient.setQueryData(
-        queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid),
+      queryClient.setQueriesData(
+        { queryKey: queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid) },
         (prev: any) => (prev ? { ...prev, [taskUUID]: res.data } : prev)
       )
       if (!opts?.silent) toast.success(t('dashboard.assignments.editor.toasts.task_saved'))

@@ -33,7 +33,9 @@ from src.security.auth import get_authenticated_user
 from src.security.session_context import AUTH_METHOD_PASSWORD
 from src.services.auth.session import issue_session_or_challenge
 from src.services.learning import verwaltung as dienst
+from src.services.learning.besuch import besuch_merken
 from src.services.learning.personen import KennungVergeben, actor_von
+from src.services.learning.sichtbarkeit import Sicht
 from src.services.learning.uebergabe import uebergabe_token
 from src.services.orgs.auth_policy import enforce_login_auth_method
 from src.services.orgs.orgs import create_org
@@ -119,22 +121,37 @@ def _kennung_vergeben() -> HTTPException:
 
 
 class GruppeKurzRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     name: str
 
 
 class KursRead(BaseModel):
-    course_id: str
+    model_config = ConfigDict(from_attributes=True)
+
+    course_id: str | None  # null: no Learning course, so no practice and no hand-over
     course_uuid: str
     titel: str
-    gruppen: list[GruppeKurzRead]
+    beschreibung: str
+    bild: str | None
     org_id: int
+    org_uuid: str
+    sichtbarkeit: Sicht | None  # null: no entry, LearnHouse's own rules
+    leitet: bool
+    besucht_am: datetime | None
+    zuletzt: datetime | None
+    hat_uebungen: bool
+    gruppen: list[GruppeKurzRead]
 
 
 class AnbieterRolleRead(BaseModel):
     org_id: int
     org_name: str
+    slug: str  # its address in the web, for the editor of its courses
+    demo: bool  # its courses cannot be opened to all
     rolle: RollenName
+    darf_verwalten: bool  # also whoever only leads a course there
 
 
 class VerwaltbarerKursRead(BaseModel):
@@ -148,6 +165,7 @@ class KursuebersichtRead(BaseModel):
     rollen: list[AnbieterRolleRead]
     # Choice for "Gruppe anlegen"; may name courses the person cannot open herself.
     verwaltbare_kurse: list[VerwaltbarerKursRead]
+    darf_verwalten: bool  # at any provider
 
 
 @router.get("/verwaltung/kursuebersicht", response_model=KursuebersichtRead)
@@ -160,14 +178,13 @@ async def get_kursuebersicht(
     rollen = await dienst.rollen_der_person(db_session, user)
     verwaltbar = await dienst.verwaltbare_kurse(db_session, user)
     return KursuebersichtRead(
-        kurse=[KursRead(course_id=k.course_id, course_uuid=k.course_uuid, titel=k.titel,
-                        gruppen=[GruppeKurzRead(id=g.id, name=g.name) for g in k.gruppen],
-                        org_id=k.org_id)
-               for k in kurse],
-        rollen=[AnbieterRolleRead(org_id=r.org_id, org_name=r.org_name, rolle=_ROLLEN_NAME[r.rolle])
+        kurse=[KursRead.model_validate(k) for k in kurse],
+        rollen=[AnbieterRolleRead(org_id=r.org_id, org_name=r.org_name, slug=r.slug, demo=r.demo,
+                                  rolle=_ROLLEN_NAME[r.rolle], darf_verwalten=r.darf_verwalten)
                 for r in rollen],
         verwaltbare_kurse=[VerwaltbarerKursRead(course_uuid=k.course_uuid, titel=k.titel, org_id=k.org_id)
                            for k in verwaltbar],
+        darf_verwalten=any(r.darf_verwalten for r in rollen),
     )
 
 
@@ -189,8 +206,8 @@ async def post_uebergabe(
 ) -> UrlRead:
     """A one-click link that opens this course on the person's own Lern-Hülle (120 s)."""
     basis = _basis(HUELLE_BASIS_ENV)
-    kurse = await dienst.kurse_der_person(request, db_session, user)
-    if payload.course_id not in {k.course_id for k in kurse}:
+    kurse = {k.course_id: k for k in await dienst.kurse_der_person(request, db_session, user) if k.course_id}
+    if payload.course_id not in kurse:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=dienst.NICHT_ERLAUBT)
     if payload.gruppe_id is not None:
         # Group surface: a member of that group, and the group belongs to this course.
@@ -201,7 +218,9 @@ async def post_uebergabe(
         actor_id = await actor_von(db_session, user)
     except KennungVergeben:
         raise _kennung_vergeben() from None
-    return UrlRead(url=_uebergabe_url(basis, actor_id, payload.course_id, payload.gruppe_id))
+    url = _uebergabe_url(basis, actor_id, payload.course_id, payload.gruppe_id)
+    await besuch_merken(db_session, user.id, kurse[payload.course_id].course_uuid)
+    return UrlRead(url=url)
 
 
 # --- Links --------------------------------------------------------------------------------
@@ -328,25 +347,44 @@ async def post_gruppe_schliessen(
 # --- People ---------------------------------------------------------------------------------
 
 
+class KursKurzRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    course_uuid: str
+    titel: str
+
+
+class BesuchterKursRead(KursKurzRead):
+    begonnen_am: datetime
+
+
 class PersonRead(BaseModel):
     user_id: int
     anzeigename: str
-    rolle: RollenName
+    rolle: RollenName | None  # null: visits a course without being a member; for Root only
     gruppen: list[str]
+    leitet: list[KursKurzRead]
+    besucht: list[BesuchterKursRead]
 
 
 @router.get("/verwaltung/personen", response_model=list[PersonRead])
 async def get_personen(
+    request: Request,
     org_id: Annotated[int, Query(gt=0)],
     user: PublicUser = Depends(_person),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> list[PersonRead]:
     try:
-        personen = await dienst.personen_des_anbieters(db_session, user, org_id)
+        personen = await dienst.personen_des_anbieters(request, db_session, user, org_id)
     except dienst.Verweigert as fehler:
         raise _verweigert(fehler) from None
     return [
-        PersonRead(user_id=p.user_id, anzeigename=p.anzeigename, rolle=_ROLLEN_NAME[p.rolle], gruppen=p.gruppen)
+        PersonRead(
+            user_id=p.user_id, anzeigename=p.anzeigename, gruppen=p.gruppen,
+            rolle=_ROLLEN_NAME[p.rolle] if p.rolle is not None else None,
+            leitet=[KursKurzRead.model_validate(k) for k in p.leitet],
+            besucht=[BesuchterKursRead.model_validate(k) for k in p.besucht],
+        )
         for p in personen
     ]
 
@@ -415,18 +453,22 @@ async def get_einladung(
 async def _einloesung_read(
     request: Request, db_session: AsyncSession, user: PublicUser | User, einloesung: dienst.Einloesung
 ) -> EinloesungRead:
-    """The redemption stands in any case; the hand-over link needs the right to open the course."""
+    """The redemption stands in any case; the hand-over link and the visit need the right to open the course."""
     url = None
+    user_id = user.id
     basis = os.environ.get(HUELLE_BASIS_ENV, "").strip().rstrip("/")
-    if einloesung.course_id is not None and basis:
+    if einloesung.course_id is not None:
         kurse = await dienst.kurse_der_person(request, db_session, user, org_id=einloesung.org_id)
-        if einloesung.course_id in {k.course_id for k in kurse}:
-            try:
-                url = _uebergabe_url(
-                    basis, await actor_von(db_session, user), einloesung.course_id, einloesung.gruppe_id
-                )
-            except KennungVergeben:
-                url = None  # the course overview reports the conflict
+        kurs = next((k for k in kurse if k.course_id == einloesung.course_id), None)
+        if kurs is not None:
+            if basis:
+                try:
+                    url = _uebergabe_url(
+                        basis, await actor_von(db_session, user), einloesung.course_id, einloesung.gruppe_id
+                    )
+                except KennungVergeben:
+                    url = None  # the course overview reports the conflict
+            await besuch_merken(db_session, user_id, kurs.course_uuid, geuebt=url is not None)
     return EinloesungRead(
         org_id=einloesung.org_id, rolle=_ROLLEN_NAME[einloesung.rolle], gruppe_id=einloesung.gruppe_id,
         course_id=einloesung.course_id, uebergabe_url=url,
@@ -491,7 +533,7 @@ async def post_einladung_konto(
         org_id, signup_provider="invite",
     )
     try:
-        einloesung = await dienst.link_einloesen(db_session, token, neu, kapazitaet=kapazitaet)
+        einloesung = await dienst.link_einloesen(db_session, token, neu, kapazitaet=kapazitaet, neues_konto=True)
     except dienst.LinkUngueltig as fehler:
         # Withdrawn (or filled up) in between: create_user's Teilnehmende membership must not outlive the link.
         await db_session.execute(

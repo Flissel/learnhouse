@@ -15,6 +15,7 @@ from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import HTTPException
 from sqlmodel import select
 
 from src.db.user_organizations import UserOrganization
@@ -105,7 +106,7 @@ class TestProvisionUserExtraMetadata:
         assert membership is not None
 
     @pytest.mark.asyncio
-    async def test_provision_user_attach_existing_user_does_not_overwrite_metadata(
+    async def test_provision_user_leaves_metadata_of_existing_account(
         self,
         token_user,
         other_org,
@@ -114,8 +115,7 @@ class TestProvisionUserExtraMetadata:
         db,
         mock_admin_side_effects,
     ):
-        # Pre-create a user who lives only in another org so the attach path
-        # is taken (not the duplicate-in-this-org rejection).
+        # Pre-create a user who lives only in another org.
         existing = User(
             id=42,
             username="existing",
@@ -140,24 +140,23 @@ class TestProvisionUserExtraMetadata:
         await db.commit()
 
         # Call provision_user with a *different* extra_metadata payload.
-        result = await provision_user(
-            token_user=token_user,
-            email="existing@example.com",
-            username="ignored",
-            first_name="ignored",
-            last_name="ignored",
-            password=None,
-            role_id=user_role.id,
-            request=mock_request,
-            db_session=db,
-            extra_metadata={"new": "value"},
-        )
+        with pytest.raises(HTTPException) as exc:
+            await provision_user(
+                token_user=token_user,
+                email="existing@example.com",
+                username="ignored",
+                first_name="ignored",
+                last_name="ignored",
+                password=None,
+                role_id=user_role.id,
+                request=mock_request,
+                db_session=db,
+                extra_metadata={"new": "value"},
+            )
+        assert exc.value.status_code == 409
 
-        # documents current behavior: attach path leaves existing metadata intact.
         await db.refresh(existing)
         assert existing.extra_metadata == {"keep": True}
-        assert result.id == existing.id
-        assert result.extra_metadata == {"keep": True}
 
     @pytest.mark.asyncio
     async def test_update_user_ignores_extra_metadata(

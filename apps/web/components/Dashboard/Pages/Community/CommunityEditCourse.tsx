@@ -2,7 +2,7 @@
 import React, { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { useTranslation } from 'react-i18next'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import { useOrg } from '@components/Contexts/OrgContext'
 import { useCommunity, useCommunityDispatch } from '@components/Contexts/CommunityContext'
 import { linkCommunityToCourse, unlinkCommunityFromCourse } from '@services/communities/communities'
@@ -39,8 +39,9 @@ const CommunityEditCourse: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedCourse, setSelectedCourse] = useState<string | null>(null)
 
+  const person = usePerson()
   const { data: coursesData, isLoading: isLoadingCourses } = useQuery({
-    queryKey: queryKeys.courses.list(org?.slug ?? ''),
+    queryKey: queryKeys.courses.listFor(org?.slug ?? '', person),
     queryFn: () => getOrgCourses(org.slug, null, accessToken),
     enabled: !!(org?.slug && accessToken),
     staleTime: 60_000,

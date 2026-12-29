@@ -12,6 +12,8 @@ type ModalParams = {
   dialogTrigger?: React.ReactNode
   addDefCloseButton?: boolean
   onOpenChange: (open: boolean) => void
+  /** Where the keyboard goes on closing, when the control that opened the dialog is gone by then. */
+  onCloseAutoFocus?: (_event: Event) => void
   isDialogOpen?: boolean
   minHeight?: 'sm' | 'md' | 'lg' | 'xl' | 'no-min'
   minWidth?: 'sm' | 'md' | 'lg' | 'xl' | 'no-min'
@@ -48,7 +50,7 @@ const Modal = (params: ModalParams) => {
       {params.dialogTrigger && (
         <DialogTrigger asChild>{params.dialogTrigger}</DialogTrigger>
       )}
-      <DialogContent className={cn(
+      <DialogContent onCloseAutoFocus={params.onCloseAutoFocus} className={cn(
         "flex flex-col",
         "w-[95vw] max-w-[95vw]",
         "max-h-[90vh]",

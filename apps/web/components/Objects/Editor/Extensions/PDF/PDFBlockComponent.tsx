@@ -75,7 +75,7 @@ function PDFBlockComponent(props: any) {
     if (!fileId) return;
 
     const pdfUrl = getActivityBlockMediaDirectory(
-      org?.org_uuid,
+      course?.courseStructure?.org_uuid ?? org?.org_uuid,
       course?.courseStructure.course_uuid,
       blockObject.content.activity_uuid || props.extension.options.activity.activity_uuid,
       blockObject.block_uuid,
@@ -99,7 +99,7 @@ function PDFBlockComponent(props: any) {
   };
 
   const pdfUrl = blockObject ? getActivityBlockMediaDirectory(
-    org?.org_uuid,
+    course?.courseStructure?.org_uuid ?? org?.org_uuid,
     course?.courseStructure.course_uuid,
     blockObject.content.activity_uuid || props.extension.options.activity.activity_uuid,
     blockObject.block_uuid,

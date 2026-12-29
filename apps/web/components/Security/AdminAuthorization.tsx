@@ -1,11 +1,16 @@
 'use client';
 import React, { useEffect, useState, useCallback, useMemo } from 'react';
-import { useLHSession } from '@components/Contexts/LHSessionContext';
+import { useLHSession, usePerson, usePersonDerAnsicht } from '@components/Contexts/LHSessionContext';
 import useAdminStatus from '@components/Hooks/useAdminStatus';
+import { useCourseRights } from '@components/Hooks/useCourseRights';
 import { usePathname, useRouter } from 'next/navigation';
 import PageLoading from '@components/Objects/Loaders/PageLoading';
 import { getUriWithOrg } from '@services/config/config';
 import { useOrg } from '@components/Contexts/OrgContext';
+import { useQuery } from '@tanstack/react-query';
+import { queryKeys } from '@/lib/query/keys';
+import { getAPIUrl } from '@services/config/config';
+import { apiFetch } from '@services/utils/ts/requests';
 import ErrorUI from '@components/Objects/StyledElements/Error/Error';
 
 type AuthorizationProps = {
@@ -16,6 +21,11 @@ type AuthorizationProps = {
 // This component wraps the whole dashboard layout, so gate all of it: the old
 // allow-list named 3 sections and left /dash plus 10 others open to any member.
 const ADMIN_PATH_PREFIX = '/dash';
+
+// The editor of one course is open to whoever may change that course: a course lead needs no role
+// at the organization, so the right to the course decides there. The same goes for its assignments.
+const COURSE_EDITOR_PATH = /^\/dash\/courses\/course\/([^/]+)/;
+const ASSIGNMENT_PATH = /^\/dash\/assignments\/([^/]+)/;
 
 const AdminAuthorization: React.FC<AuthorizationProps> = ({ children, authorizationMode }) => {
   const session = useLHSession() as any;
@@ -37,9 +47,35 @@ const AdminAuthorization: React.FC<AuthorizationProps> = ({ children, authorizat
     return pathname === ADMIN_PATH_PREFIX || pathname.startsWith(`${ADMIN_PATH_PREFIX}/`);
   }, [pathname]);
 
+  // Asked without a role only. Signed out nothing is asked, but the last answer is kept: whoever comes
+  // back must not find the editor, and what they typed there, replaced by a loading screen.
+  const withoutRole = authorizationMode === 'page' && !loading && !isAdmin;
+  const editedCourse = withoutRole ? COURSE_EDITOR_PATH.exec(pathname ?? '')?.[1] : undefined;
+  const editedAssignment = withoutRole ? ASSIGNMENT_PATH.exec(pathname ?? '')?.[1] : undefined;
+  const accessToken: string | undefined = session.data?.tokens?.access_token;
+  const signedIn = usePerson();
+  const person = usePersonDerAnsicht();
+  // The page itself reads the assignment under the same key.
+  const assignmentUuid = editedAssignment ? `assignment_${editedAssignment}` : '';
+  const { data: assignment, error: assignmentError } = useQuery<{ course_uuid?: string | null }>({
+    queryKey: queryKeys.assignments.detail(assignmentUuid, person),
+    queryFn: () => apiFetch(`${getAPIUrl()}assignments/${assignmentUuid}`, accessToken),
+    enabled: assignmentUuid !== '' && !!accessToken && person !== undefined && person === signedIn,
+    staleTime: 60_000,
+  });
+  const courseUuid = editedCourse ? `course_${editedCourse}` : (editedAssignment && assignment?.course_uuid) || '';
+  const { rights: courseRights, error: rightsError } = useCourseRights(courseUuid);
+
+  const asksCourse = isUserAuthenticated && (editedCourse ?? editedAssignment) !== undefined;
+  const courseError = accessToken ? assignmentError ?? rightsError : { status: 401, message: 'not authenticated' };
+  const mayEditCourse = asksCourse && courseRights?.permissions?.update === true;
+  const stillAsking = courseUuid !== '' ? !courseRights : !assignment;
+  const courseUndecided = asksCourse && !courseError && stillAsking;
+  const mayEnter = isAdmin === true || mayEditCourse;
+
   const authorizeUser = useCallback(() => {
-    if (loading) {
-      return; // Wait until the admin status is determined
+    if (loading || courseUndecided) {
+      return; // Wait until the admin status and the rights to the course are determined
     }
 
     if (!isUserAuthenticated) {
@@ -57,23 +93,26 @@ const AdminAuthorization: React.FC<AuthorizationProps> = ({ children, authorizat
       if (isAdminPath) {
         // No redirect on denial: pushing to /dash raced the render below, so the
         // message only flashed and the user never learned why.
-        setIsAuthorized(isAdmin === true);
+        setIsAuthorized(mayEnter);
       } else {
         setIsAuthorized(true);
       }
     } else if (authorizationMode === 'component') {
       setIsAuthorized(isAdmin === true);
     }
-  }, [loading, isUserAuthenticated, isAdmin, isAdminPath, authorizationMode, router]);
+  }, [loading, isUserAuthenticated, isAdmin, isAdminPath, mayEnter, courseUndecided, authorizationMode, router]);
 
   useEffect(() => {
     authorizeUser();
   }, [authorizeUser]);
 
+  // The decision for the last page, yes or no, may still stand when a course lead walks on to another one.
+  const outdated = isAdminPath && isUserAuthenticated && (courseUndecided || isAuthorized !== mayEnter);
+
   // Undecided counts as loading, but only in page mode — component mode renders
   // inline (the sidebar, the dashboard home), where a full-screen spinner in
   // place of the component would be worse than rendering nothing.
-  if (loading || (authorizationMode === 'page' && isAuthorized === null)) {
+  if (loading || (authorizationMode === 'page' && isAuthorized === null) || (authorizationMode === 'page' && outdated)) {
     return (
       <div className="flex justify-center items-center h-screen">
         <PageLoading />
@@ -84,7 +123,7 @@ const AdminAuthorization: React.FC<AuthorizationProps> = ({ children, authorizat
   if (authorizationMode === 'page' && isAuthorized === false) {
     // 403 is what classifyError matches to the catalog's `permission` category,
     // which supplies the copy and the Home / sign out / report actions.
-    return <ErrorUI error={{ status: 403, message: 'admin_only' }} />;
+    return <ErrorUI error={(asksCourse && courseError) || { status: 403, message: 'admin_only' }} />;
   }
 
   return <>{isAuthorized && children}</>;

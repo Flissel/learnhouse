@@ -15,6 +15,7 @@ from sqlmodel import select
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 from src.core.events.database import get_db_session
+from src.core.learning_mode import is_local_learning_mode_enabled
 from src.db.courses.courses import Course
 from src.db.organization_config import OrganizationConfig
 from src.db.organizations import Organization
@@ -22,6 +23,7 @@ from src.db.users import PublicUser, AnonymousUser, APITokenUser
 from src.security.auth import get_current_user, get_authenticated_user, resolve_acting_user_id
 from src.security.features_utils.usage import reserve_ai_credit
 from src.security.org_auth import is_org_member, require_org_admin, enforce_org_mfa
+from src.security.rbac import AccessAction, check_resource_access
 from src.services.ai.base import (
     get_chat_session_history,
     save_message_to_history,
@@ -36,6 +38,7 @@ from src.services.ai.base import (
 from src.services.ai.rag.embedding_service import embed_course_content
 from src.services.ai.rag.query_service import query_course_rag_stream
 from src.services.ai.llm import model_for_tier
+from src.services.courses.activities.activities import readable_and_withheld_activity_ids
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +154,7 @@ async def rag_chat_event_generator(
             "content": {"text/event-stream": {}},
         },
         401: {"description": "Authentication required"},
-        403: {"description": "AI features disabled, copilot disabled, or user has no organization"},
+        403: {"description": "AI features disabled, copilot disabled, no access to the course, or user has no organization"},
         404: {"description": "Course or organization not found"},
     },
 )
@@ -166,7 +169,10 @@ async def api_rag_chat(
 
     - If course_uuid is provided, searches within that course only.
     - If course_uuid is omitted, searches across all courses for the user's org.
+
+    Either way only in activities the user may read.
     """
+    course = None
     course_id = None
     org_id = None
 
@@ -210,6 +216,10 @@ async def api_rag_chat(
     # Org-wide two-factor policy, applied after the membership gate.
     await enforce_org_mfa(resolve_acting_user_id(current_user), org_id, db_session)
 
+    # Membership alone does not open a course that is a draft or kept to certain groups.
+    if course is not None:
+        await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+
     # Check if copilot is enabled for this org
     org_config = (await db_session.execute(
         select(OrganizationConfig).where(OrganizationConfig.org_id == org_id)
@@ -244,6 +254,19 @@ async def api_rag_chat(
     ):
         raise HTTPException(status_code=404, detail="Chat session not found")
 
+    if course is not None:
+        courses = [course]
+    elif is_local_learning_mode_enabled():
+        courses = []  # its search answers per course only: nothing would be found
+    else:
+        courses = (await db_session.execute(select(Course).where(Course.org_id == org_id))).scalars().all()
+    activity_ids: set[int] = set()
+    withheld_ids: set[int] = set()
+    for readable in courses:
+        of_course = await readable_and_withheld_activity_ids(request, readable, current_user, db_session)
+        activity_ids |= of_course[0]
+        withheld_ids |= of_course[1]
+
     # Atomic credit reservation — RAG chat makes 2 API calls (embedding + generation)
     await reserve_ai_credit(org_id, db_session, amount=2)
 
@@ -256,6 +279,8 @@ async def api_rag_chat(
         org_id=org_id,
         db_session=db_session,
         message_history=chat_session["message_history"],
+        activity_ids=activity_ids,
+        withheld_activity_ids=withheld_ids,
         course_id=course_id,
         mode=chat_request.mode or "course_only",
     )

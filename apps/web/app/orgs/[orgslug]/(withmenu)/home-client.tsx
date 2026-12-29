@@ -2,6 +2,9 @@
 import React from 'react'
 import { useOrg } from '@components/Contexts/OrgContext'
 import { useCourses } from '@/hooks/queries/useCourses'
+import { useKurskatalog } from '@/hooks/queries/useKurskatalog'
+import { alsKatalogKurs, giltAlterKatalog } from '@/lib/learning/kursliste'
+import { LadeFehler } from '@components/Learning/KursZustaende'
 import LandingClassic from '@components/Landings/LandingClassic'
 import LandingCustom from '@components/Landings/LandingCustom'
 import { JsonLd } from '@components/SEO/JsonLd'
@@ -11,7 +14,12 @@ import GeneralWrapperStyled from '@components/Objects/StyledElements/Wrappers/Ge
 
 export default function HomeClient({ orgslug }: { orgslug: string }) {
   const org = useOrg() as any
-  const { data: courses, isLoading: coursesLoading } = useCourses(orgslug)
+  const { zustand, neuLaden } = useKurskatalog(orgslug)
+  const katalog = giltAlterKatalog(zustand)
+  const { data: katalogKurse, isLoading: katalogLaedt } = useCourses(orgslug, { enabled: katalog })
+  const eigeneKurse = zustand.art === 'bereit' ? zustand.daten.kurse.map(alsKatalogKurs) : undefined
+  const courses = katalog ? katalogKurse : eigeneKurse
+  const coursesLoading = katalog ? katalogLaedt : zustand.art === 'laden'
 
   const landingConfig = org?.config?.config?.customization?.landing || org?.config?.config?.landing
   const hasCustomLanding = landingConfig?.enabled
@@ -28,6 +36,8 @@ export default function HomeClient({ orgslug }: { orgslug: string }) {
         }),
       }
     : null
+
+  const kurseFehler = zustand.art === 'fehler' ? <LadeFehler onNeuLaden={neuLaden} text={zustand.text} /> : undefined
 
   if (!org || (!hasCustomLanding && coursesLoading)) {
     return (
@@ -54,7 +64,9 @@ export default function HomeClient({ orgslug }: { orgslug: string }) {
     <div className="w-full">
       {orgJsonLd && <JsonLd data={orgJsonLd} />}
       {hasCustomLanding ? (
-        <LandingCustom landing={landingConfig} orgslug={orgslug} />
+        <LandingCustom courses={courses} coursesError={kurseFehler} landing={landingConfig} orgslug={orgslug} />
+      ) : kurseFehler ? (
+        <GeneralWrapperStyled>{kurseFehler}</GeneralWrapperStyled>
       ) : (
         <LandingClassic
           courses={courses || []}

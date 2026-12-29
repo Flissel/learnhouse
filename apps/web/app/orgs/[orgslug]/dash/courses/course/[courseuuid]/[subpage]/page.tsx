@@ -1,6 +1,7 @@
 'use client'
 import React, { use, useEffect } from 'react';
-import { CourseProvider } from '../../../../../../../../components/Contexts/CourseContext'
+import { CourseProvider, useCourse } from '../../../../../../../../components/Contexts/CourseContext'
+import KursAnbieter, { Ladefehler } from '@components/Contexts/KursAnbieter'
 import { CourseOverviewTop } from '@components/Dashboard/Misc/CourseOverviewTop'
 import { motion } from 'motion/react'
 import { GalleryVerticalEnd, Globe, Info, UserPen, Award, Lock, Search } from 'lucide-react'
@@ -11,13 +12,15 @@ import EditCourseAccess from '@components/Dashboard/Pages/Course/EditCourseAcces
 import EditCourseContributors from '@components/Dashboard/Pages/Course/EditCourseContributors/EditCourseContributors'
 import EditCourseCertification from '@components/Dashboard/Pages/Course/EditCourseCertification/EditCourseCertification'
 import EditCourseSEO from '@components/Dashboard/Pages/Course/EditCourseSEO/EditCourseSEO'
-import { useCourseRights } from '@hooks/useCourseRights'
+import { useCourseRights, type CourseRights } from '@hooks/useCourseRights'
+import useAdminStatus from '@components/Hooks/useAdminStatus'
 import { useRouter } from 'next/navigation'
 import { getUriWithOrg } from '@services/config/config';
 import { useTranslation } from 'react-i18next';
 import { PlanLevel } from '@services/plans/plans';
 import FeatureGate from '@components/Dashboard/Shared/FeatureGate/FeatureGate';
 import CourseAnalyticsTab from '@components/Dashboard/Analytics/Course/CourseAnalyticsTab';
+import { useOrgMembership } from '@components/Contexts/OrgContext'
 import { DashTabBar, DashTabItem } from '@components/Dashboard/Shared/DashTabBar/DashTabBar';
 
 export type CourseOverviewParams = {
@@ -26,21 +29,70 @@ export type CourseOverviewParams = {
   subpage: string
 }
 
+/** Any of these opens the editor; each tab asks for one of them. */
+const TAB_PERMISSIONS = [
+  'update', 'update_content', 'manage_access', 'manage_contributors', 'create_certifications',
+] as const satisfies ReadonlyArray<keyof CourseRights['permissions']>
+type TabPermission = (typeof TAB_PERMISSIONS)[number]
+
 function CourseOverviewPage(props: { params: Promise<CourseOverviewParams> }) {
   const { t } = useTranslation()
   const params = use(props.params);
-  const router = useRouter();
-
-  function getEntireCourseUUID(courseuuid: string) {
-    // add course_ to uuid
-    return `course_${courseuuid}`
-  }
-
-  const courseuuid = getEntireCourseUUID(params.courseuuid)
+  const courseuuid = `course_${params.courseuuid}`
   const { hasPermission, isLoading: rightsLoading } = useCourseRights(courseuuid)
 
+  // Access denied (rights loaded but no tabs visible)
+  if (!rightsLoading && !TAB_PERMISSIONS.some((permission) => hasPermission(permission))) {
+    return (
+      <div className="h-screen w-full bg-[#f8f8f8] flex items-center justify-center">
+        <div className="text-center">
+          <Lock className="mx-auto h-12 w-12 text-gray-400 mb-4" />
+          <h3 className="text-lg font-medium text-gray-900 mb-2">{t('dashboard.courses.settings.access_denied.title')}</h3>
+          <p className="text-gray-500">{t('dashboard.courses.settings.access_denied.message')}</p>
+        </div>
+      </div>
+    )
+  }
+
+  // CourseProvider is always rendered so course meta fetches IN PARALLEL with rights —
+  // no sequential waterfall.
+  return (
+    <CourseProvider
+      key={courseuuid}
+      courseuuid={courseuuid}
+      withUnpublishedActivities={true}
+      errorPage={(error: unknown) => <Ladefehler error={error} />}
+    >
+      <CourseEditor courseuuid={courseuuid} params={params} />
+    </CourseProvider>
+  )
+}
+
+export default CourseOverviewPage
+
+function CourseEditor({ courseuuid, params }: { courseuuid: string; params: CourseOverviewParams }) {
+  const { courseStructure, isLoading } = useCourse()
+  return (
+    <KursAnbieter laedt={isLoading} slug={courseStructure.org_slug}>
+      <CourseEditorTabs courseuuid={courseuuid} params={params} />
+    </KursAnbieter>
+  )
+}
+
+function CourseEditorTabs({ courseuuid, params }: { courseuuid: string; params: CourseOverviewParams }) {
+  const { t } = useTranslation()
+  const router = useRouter();
+  const { hasPermission, isLoading: rightsLoading } = useCourseRights(courseuuid)
+  // The provider of the course; `params` names the opened one.
+  const { orgslug } = useOrgMembership()
+
+  // The API gives the figures of a course to whoever may manage its organization, not to a course lead.
+  const { canManageOrg } = useAdminStatus()
+
   // Define tab configurations with their required permissions
-  const tabs = [
+  const tabs: Array<{
+    key: string; label: string; icon: React.ElementType; href: string; requiredPermission: TabPermission; requiresPlan?: PlanLevel
+  }> = [
     {
       key: 'general',
       label: t('dashboard.courses.settings.tabs.general'),
@@ -85,14 +137,14 @@ function CourseOverviewPage(props: { params: Promise<CourseOverviewParams> }) {
       requiredPermission: 'create_certifications' as const,
       requiresPlan: 'pro' as PlanLevel
     },
-    {
+    ...(canManageOrg ? [{
       key: 'analytics',
       label: t('dashboard.courses.settings.tabs.analytics'),
       icon: ChartBar,
       href: `/dash/courses/course/${params.courseuuid}/analytics`,
       requiredPermission: 'update' as const,
       requiresPlan: 'pro' as PlanLevel
-    }
+    }] : [])
   ]
 
   // Filter tabs based on permissions
@@ -110,27 +162,12 @@ function CourseOverviewPage(props: { params: Promise<CourseOverviewParams> }) {
     }
   }, [rightsLoading, hasAccessToCurrentPage, visibleTabs, router, params.orgslug])
 
-  // Access denied (rights loaded but no tabs visible)
-  if (!rightsLoading && visibleTabs.length === 0) {
-    return (
-      <div className="h-screen w-full bg-[#f8f8f8] flex items-center justify-center">
-        <div className="text-center">
-          <Lock className="mx-auto h-12 w-12 text-gray-400 mb-4" />
-          <h3 className="text-lg font-medium text-gray-900 mb-2">{t('dashboard.courses.settings.access_denied.title')}</h3>
-          <p className="text-gray-500">{t('dashboard.courses.settings.access_denied.message')}</p>
-        </div>
-      </div>
-    )
-  }
-
-  // CourseProvider is always rendered so course meta fetches IN PARALLEL with rights —
-  // no sequential waterfall. The tab content is gated by hasPermission() which returns
-  // false (safe default) until rights finish loading.
+  // The tab content is gated by hasPermission() which returns false (safe default)
+  // until rights finish loading.
   return (
     <div className="h-screen w-full bg-[#f8f8f8] grid grid-rows-[auto_1fr] grid-cols-1">
-      <CourseProvider courseuuid={courseuuid} withUnpublishedActivities={true}>
         <div className="ps-4 pe-4 sm:ps-10 sm:pe-10 text-sm tracking-tight bg-[#fcfbfc] z-10 nice-shadow relative min-w-0 overflow-hidden">
-          <CourseOverviewTop params={params} />
+          <CourseOverviewTop params={{ ...params, orgslug }} />
           <DashTabBar tabs={tabs.map((tab) => {
             const hasAccess = hasPermission(tab.requiredPermission)
             const IconComponent = tab.icon
@@ -170,22 +207,22 @@ function CourseOverviewPage(props: { params: Promise<CourseOverviewParams> }) {
               </div>
             ) : null}
             {!rightsLoading && params.subpage == 'content' && hasPermission('update_content') ? (
-              <EditCourseStructure orgslug={params.orgslug} />
+              <EditCourseStructure orgslug={orgslug} />
             ) : null}
             {!rightsLoading && params.subpage == 'general' && hasPermission('update') ? (
-              <EditCourseGeneral orgslug={params.orgslug} />
+              <EditCourseGeneral orgslug={orgslug} />
             ) : null}
             {!rightsLoading && params.subpage == 'access' && hasPermission('manage_access') ? (
-              <EditCourseAccess orgslug={params.orgslug} />
+              <EditCourseAccess orgslug={orgslug} />
             ) : null}
             {!rightsLoading && params.subpage == 'contributors' && hasPermission('manage_contributors') ? (
-              <EditCourseContributors orgslug={params.orgslug} />
+              <EditCourseContributors orgslug={orgslug} />
             ) : null}
             {!rightsLoading && params.subpage == 'seo' && hasPermission('update') ? (
               <>
                 <div className="h-6" />
                 <FeatureGate feature="seo">
-                  <EditCourseSEO orgslug={params.orgslug} />
+                  <EditCourseSEO orgslug={orgslug} />
                 </FeatureGate>
               </>
             ) : null}
@@ -193,20 +230,17 @@ function CourseOverviewPage(props: { params: Promise<CourseOverviewParams> }) {
               <>
                 <div className="h-6" />
                 <FeatureGate feature="certifications">
-                  <EditCourseCertification orgslug={params.orgslug} />
+                  <EditCourseCertification orgslug={orgslug} />
                 </FeatureGate>
               </>
             ) : null}
-            {!rightsLoading && params.subpage == 'analytics' && hasPermission('update') ? (
+            {!rightsLoading && params.subpage == 'analytics' && hasAccessToCurrentPage ? (
               <FeatureGate feature="course_analytics">
                 <CourseAnalyticsTab courseUUID={courseuuid} />
               </FeatureGate>
             ) : null}
           </div>
         </motion.div>
-      </CourseProvider>
     </div>
   )
 }
-
-export default CourseOverviewPage

@@ -1,4 +1,5 @@
 import React from 'react'
+import { usePerson } from '@components/Contexts/LHSessionContext'
 import { createBeforeUnloadHandler } from '@components/Objects/Editor/unsavedChangesGuard'
 
 // Value-driven auto-save.
@@ -107,6 +108,10 @@ export function useAutoSave({
   const savedRef = React.useRef(savedValue)
   const saveRef = React.useRef(save)
   const enabledRef = React.useRef(enabled)
+  // Signed out, nothing is sent: without an access token the API goes by the
+  // cookie, which may already belong to the next person. The value stays dirty.
+  const signedIn = typeof usePerson() === 'number'
+  const signedInRef = React.useRef(signedIn)
   const inFlight = React.useRef(false)
   const mounted = React.useRef(true)
   // Points at the persist-based flush (defined below). Used by the unmount and
@@ -118,6 +123,7 @@ export function useAutoSave({
   React.useEffect(() => { savedRef.current = savedValue })
   React.useEffect(() => { saveRef.current = save })
   React.useEffect(() => { enabledRef.current = enabled })
+  React.useEffect(() => { signedInRef.current = signedIn })
 
   // After a failed save, schedule a single re-arm of the debounce effect so the
   // still-dirty value is retried once the backoff elapses (the effect's string
@@ -145,6 +151,10 @@ export function useAutoSave({
   const inFlightPromise = React.useRef<Promise<SaveOutcome> | null>(null)
 
   const doSave = React.useCallback(async (silent: boolean): Promise<SaveOutcome> => {
+    if (!signedInRef.current) {
+      if (mounted.current) setStatus('error')
+      return 'retry'
+    }
     inFlight.current = true
     const attemptedValue = curRef.current
     // A brand-new value gets a fresh retry budget: the cap must bound retries of
@@ -244,8 +254,9 @@ export function useAutoSave({
     const id = setTimeout(() => { runAutoSave() }, debounceMs)
     return () => clearTimeout(id)
     // retryTick re-arms this effect after a failed save so a still-dirty value
-    // is retried even though the value/baseline strings are unchanged.
-  }, [currentValue, savedValue, enabled, debounceMs, runAutoSave, retryTick])
+    // is retried even though the value/baseline strings are unchanged; so does
+    // signing in again.
+  }, [currentValue, savedValue, enabled, debounceMs, runAutoSave, retryTick, signedIn])
 
   // Persist whatever the debounce timer hasn't sent yet when the component goes
   // away. Continuous typing re-arms the 1000ms timer on every keystroke, so

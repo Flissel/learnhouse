@@ -6,9 +6,9 @@ grounded in course content.
 """
 
 import logging
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator, Collection, Optional
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -86,6 +86,9 @@ async def query_course_rag(
     db_session: AsyncSession,
     course_id: Optional[int] = None,
     top_k: int = TOP_K,
+    *,
+    activity_ids: Collection[int],
+    withheld_activity_ids: Collection[int],
 ) -> dict:
     """
     Retrieve relevant course content via vector similarity search.
@@ -96,11 +99,23 @@ async def query_course_rag(
         course_id: Optional course ID to scope to a single course (None = all courses)
         db_session: Database session
         top_k: Number of results to return
+        activity_ids: The activities the reader may see (``readable_activity_ids``). Only these are
+            searched; without any, nothing is.
+        withheld_activity_ids: Those locked or unpaid for the reader (``withheld_activity_ids``).
+            Needed in local Learning mode, whose passages come from the source documents of the
+            course and name no activity: as soon as one is withheld, nothing is searched, since
+            its text could be among the passages. A draft merely missing in ``activity_ids`` does
+            not stop the search: the passages are source material, not the text of the draft.
 
     Returns:
         {context: str, sources: list[dict]}
     """
+    if not activity_ids:
+        return {"context": "", "sources": []}
+
     if is_local_learning_mode_enabled():
+        if withheld_activity_ids:
+            return {"context": "", "sources": []}
         return await _query_learning_runtime(
             question, org_id, course_id, db_session, top_k
         )
@@ -119,7 +134,7 @@ async def query_course_rag(
                    ce.embedding <=> :query_embedding AS distance
             FROM course_embedding ce
             JOIN course c ON c.id = ce.course_id
-            WHERE ce.org_id = :org_id AND ce.course_id = :course_id
+            WHERE ce.org_id = :org_id AND ce.course_id = :course_id AND ce.activity_id IN :activity_ids
             ORDER BY ce.embedding <=> :query_embedding
             LIMIT :top_k
         """)
@@ -128,6 +143,7 @@ async def query_course_rag(
             "org_id": org_id,
             "course_id": course_id,
             "top_k": top_k,
+            "activity_ids": list(activity_ids),
         }
     else:
         sql = text("""
@@ -137,7 +153,7 @@ async def query_course_rag(
                    ce.embedding <=> :query_embedding AS distance
             FROM course_embedding ce
             JOIN course c ON c.id = ce.course_id
-            WHERE ce.org_id = :org_id
+            WHERE ce.org_id = :org_id AND ce.activity_id IN :activity_ids
             ORDER BY ce.embedding <=> :query_embedding
             LIMIT :top_k
         """)
@@ -145,7 +161,9 @@ async def query_course_rag(
             "query_embedding": embedding_str,
             "org_id": org_id,
             "top_k": top_k,
+            "activity_ids": list(activity_ids),
         }
+    sql = sql.bindparams(bindparam("activity_ids", expanding=True))
 
     results = (await db_session.execute(sql, params)).fetchall()
 
@@ -191,11 +209,16 @@ async def query_course_rag_stream(
     org_id: int,
     db_session: AsyncSession,
     message_history: list,
+    activity_ids: Collection[int],
+    withheld_activity_ids: Collection[int],
     course_id: Optional[int] = None,
     mode: str = "course_only",
 ) -> tuple[AsyncGenerator[str, None], list[dict]]:
     """
     Perform RAG retrieval and return a streaming LLM response.
+
+    ``activity_ids`` are the activities the reader may see, ``withheld_activity_ids`` those locked or
+    unpaid for them; see ``query_course_rag``.
 
     Returns:
         Tuple of (stream_generator, sources)
@@ -206,6 +229,8 @@ async def query_course_rag_stream(
         org_id=org_id,
         db_session=db_session,
         course_id=course_id,
+        activity_ids=activity_ids,
+        withheld_activity_ids=withheld_activity_ids,
     )
 
     context = rag_result["context"]

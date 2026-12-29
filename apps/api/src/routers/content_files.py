@@ -5,7 +5,7 @@ Serves static content files from S3 storage when S3 is enabled.
 Replaces the StaticFiles mount for S3 deployments.
 
 SECURITY:
-- Activity content (videos, PDFs, blocks) for non-public courses requires auth
+- Activity content (videos, PDFs, blocks) follows the course check and the lesson lock
 - Course-level metadata (thumbnails) is always public (shown in listings)
 - Org-level content (logos, branding) is always public
 - Podcast episode content for non-public podcasts requires auth
@@ -22,7 +22,6 @@ from botocore.exceptions import ClientError
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 from src.core.events.database import get_db_session
-from src.db.courses.courses import Course
 from src.db.podcasts.podcasts import Podcast
 from src.db.users import AnonymousUser, PublicUser, APITokenUser
 from src.db.user_organizations import UserOrganization
@@ -30,6 +29,11 @@ from src.security.auth import get_current_user
 from src.security.submission_file_access import (
     is_submission_file,
     enforce_submission_file_access,
+)
+from src.services.courses.datei_zugriff import (
+    CACHE_OEFFENTLICH,
+    CACHE_PRIVAT,
+    verlange_zugriff_auf_pfad,
 )
 from src.services.courses.transfer.storage_utils import (
     get_storage_client,
@@ -147,12 +151,15 @@ async def _check_content_access(
     current_user: PublicUser | AnonymousUser | APITokenUser,
     db_session: AsyncSession,
     request: Request | None = None,
-) -> None:
+) -> str | None:
     """
     Check if the user has access to the requested content.
 
+    Returns the Cache-Control value for the file. None goes out as private: only branches open to
+    everyone answer CACHE_OEFFENTLICH.
+
     Path patterns:
-    - orgs/{uuid}/courses/{uuid}/activities/{uuid}/... → check course access
+    - orgs/{uuid}/courses/{uuid}/activities/{uuid}/... → check course and lesson
     - orgs/{uuid}/courses/{uuid}/...                   → course metadata (public)
     - orgs/{uuid}/podcasts/{uuid}/episodes/{uuid}/...  → check podcast access
     - orgs/{uuid}/...                                  → org-level (public)
@@ -164,40 +171,18 @@ async def _check_content_access(
     # member, or anyone on a public course, download another learner's work).
     if is_submission_file(parts):
         await enforce_submission_file_access(parts, current_user, db_session, request)
-        return
+        return CACHE_PRIVAT
 
-    # Activity content: requires course to be public or user to be org member
+    # Activity content follows the course check and the lesson lock
     if (
         len(parts) >= 6
         and parts[0] == 'orgs'
         and parts[2] == 'courses'
         and parts[4] == 'activities'
     ):
-        course_uuid = parts[3]
-        course = (await db_session.execute(
-            select(Course).where(Course.course_uuid == course_uuid)
-        )).scalars().first()
-        if not course:
-            raise HTTPException(status_code=403, detail="Access denied")
-        if course.public:
-            return  # Public course — allow anonymous
-        if isinstance(current_user, AnonymousUser):
-            raise HTTPException(status_code=401, detail="Authentication required")
-        # Verify API token is scoped to the correct org
-        if isinstance(current_user, APITokenUser):
-            if current_user.org_id != course.org_id:
-                raise HTTPException(status_code=403, detail="Access denied")
-            return
-        # Verify user belongs to the org that owns this course
-        membership = (await db_session.execute(
-            select(UserOrganization).where(
-                UserOrganization.user_id == current_user.id,
-                UserOrganization.org_id == course.org_id,
-            )
-        )).scalars().first()
-        if not membership:
-            raise HTTPException(status_code=403, detail="Access denied")
-        return
+        return await verlange_zugriff_auf_pfad(
+            request, db_session, current_user, course_uuid=parts[3], activity_uuid=parts[5]
+        )
 
     # Podcast episode content: requires podcast to be public or user to be org member
     if (
@@ -213,7 +198,7 @@ async def _check_content_access(
         if not podcast:
             raise HTTPException(status_code=403, detail="Access denied")
         if podcast.public:
-            return  # Public podcast — allow anonymous
+            return CACHE_OEFFENTLICH  # Public podcast — allow anonymous
         if isinstance(current_user, AnonymousUser):
             raise HTTPException(status_code=401, detail="Authentication required")
         # Verify API token is scoped to the correct org
@@ -248,11 +233,11 @@ async def _check_content_access(
 
     # Course metadata (thumbnails, etc.) and org-level content — always public
     if len(parts) >= 2 and parts[0] == 'orgs':
-        return
+        return CACHE_OEFFENTLICH
 
     # User content (avatars, profile images) — always public
     if len(parts) >= 2 and parts[0] == 'users':
-        return
+        return CACHE_OEFFENTLICH
 
     if isinstance(current_user, AnonymousUser):
         raise HTTPException(status_code=401, detail="Authentication required")
@@ -262,7 +247,7 @@ async def _check_content_access(
 @router.get(
     "/content/{file_path:path}",
     summary="Serve a content file",
-    description="Streams a content file (videos, PDFs, images, etc.) from S3 storage. Supports HTTP Range requests for video/audio seeking. Access is enforced based on the path prefix: activity and podcast episode content require authentication and org membership for non-public resources, while course metadata and org branding are public.",
+    description="Streams a content file (videos, PDFs, images, etc.) from S3 storage. Supports HTTP Range requests for video/audio seeking. Files of a lesson follow the course and the lesson: without signing in only an open, published lesson of a public course; otherwise read access to the course and membership of its organization (not needed if the course is public or open to all); locked lessons and drafts only for those who may see them. Episodes of a private podcast require organization membership. Course images and organization branding are public.",
     responses={
         200: {"description": "File streamed successfully"},
         206: {"description": "Partial content returned for a Range request"},
@@ -288,7 +273,7 @@ async def serve_content_file(
     if safe_path is None:
         raise HTTPException(status_code=400, detail="Invalid path")
 
-    await _check_content_access(safe_path, current_user, db_session, request=request)
+    cache = await _check_content_access(safe_path, current_user, db_session, request=request)
 
     s3_key = f"content/{safe_path}"
     s3_client = get_storage_client()
@@ -317,7 +302,7 @@ async def serve_content_file(
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": mime_type,
-        "Cache-Control": "public, max-age=86400",
+        "Cache-Control": cache or CACHE_PRIVAT,
         "X-Content-Type-Options": "nosniff",
         "Content-Disposition": _content_disposition(mime_type, safe_path),
         **_security_headers(mime_type),
@@ -429,7 +414,7 @@ async def head_content_file(
     if safe_path is None:
         raise HTTPException(status_code=400, detail="Invalid path")
 
-    await _check_content_access(safe_path, current_user, db_session, request=request)
+    cache = await _check_content_access(safe_path, current_user, db_session, request=request)
 
     s3_key = f"content/{safe_path}"
     s3_client = get_storage_client()
@@ -460,7 +445,7 @@ async def head_content_file(
             "Accept-Ranges": "bytes",
             "Content-Length": str(file_size),
             "Content-Type": mime_type,
-            "Cache-Control": "public, max-age=86400",
+            "Cache-Control": cache or CACHE_PRIVAT,
             "X-Content-Type-Options": "nosniff",
             "Content-Disposition": _content_disposition(mime_type, safe_path),
             **_security_headers(mime_type),

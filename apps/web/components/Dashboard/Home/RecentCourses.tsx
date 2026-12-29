@@ -6,7 +6,7 @@ import { queryKeys } from '@/lib/query/keys'
 import { useTranslation } from 'react-i18next'
 import { formatDate } from '@/lib/format'
 import { useOrg } from '@components/Contexts/OrgContext'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import { getCourseThumbnailMediaDirectory } from '@services/media/media'
 import { getOrgCourses } from '@services/courses/courses'
 import { SafeImage } from '@components/Objects/SafeImage'
@@ -19,8 +19,9 @@ export default function RecentCourses() {
   const token = session?.data?.tokens?.access_token
   const orgslug = org?.slug
 
+  const person = usePerson()
   const { data: coursesData, isLoading } = useQuery({
-    queryKey: [...queryKeys.courses.list(orgslug), 'recent', 8],
+    queryKey: queryKeys.courses.mitEntwuerfen(orgslug, 100, person),
     queryFn: () => getOrgCourses(orgslug, null, token, true),
     enabled: !!token && !!orgslug,
     staleTime: 60_000,

@@ -96,7 +96,7 @@ const CourseInfo = memo(({ course, org }: { course: any, org: any }) => {
       <img
         className="w-[35px] sm:w-[45px] h-[20px] sm:h-[26px] rounded-md object-cover flex-shrink-0"
         src={`${getCourseThumbnailMediaDirectory(
-          org?.org_uuid,
+          course?.org_uuid ?? org?.org_uuid,
           course.course_uuid,
           course.thumbnail_image
         )}`}

@@ -134,6 +134,9 @@ export const OrgMenu = (props: any) => {
     setIsMenuOpen(!isMenuOpen)
   }
 
+  // A tap on an entry of the open panel leads to a page the panel would cover.
+  useEffect(() => { setIsMenuOpen(false) }, [pathname])
+
   // Only hide menu if we're in an activity page and focus mode is enabled
   if (pathname?.includes('/activity/') && isFocusMode) {
     return null;
@@ -152,8 +155,8 @@ export const OrgMenu = (props: any) => {
         }}
       >
         <div className="flex items-center justify-between w-full max-w-(--breakpoint-2xl) mx-auto px-4 sm:px-6 lg:px-8 h-full">
-          <div className="flex items-center space-x-5 md:w-auto w-full">
-            <div className="logo flex md:w-auto w-full justify-center">
+          <div className="flex min-w-0 items-center space-x-5 md:w-auto w-full">
+            <div className="logo flex shrink-0 md:w-auto w-full justify-center">
               <Link href={getUriWithOrg(orgslug, '/')}>
                 <div className="flex w-auto h-9 rounded-md items-center m-auto py-1 justify-center">
                   {org?.logo_image ? (
@@ -169,8 +172,8 @@ export const OrgMenu = (props: any) => {
                 </div>
               </Link>
             </div>
-            <div className="hidden md:flex">
-              <MenuLinks orgslug={orgslug} primaryColor={primaryColor} />
+            <div className="hidden min-w-0 md:flex">
+              <MenuLinks kompakt orgslug={orgslug} primaryColor={primaryColor} />
             </div>
           </div>
 
@@ -363,7 +366,9 @@ export const OrgMenu = (props: any) => {
               <HeaderProfileBox primaryColor={primaryColor} />
             </div>
             <button
-              className={`md:hidden focus:outline-hidden ${colors.text}`}
+              aria-expanded={isMenuOpen}
+              aria-label={isMenuOpen ? 'Menü schließen' : 'Menü öffnen'}
+              className={`md:hidden rounded-md focus:outline-hidden focus-visible:ring-2 focus-visible:ring-current ${colors.text}`}
               onClick={toggleMenu}
             >
               {isMenuOpen ? (
@@ -380,12 +385,14 @@ export const OrgMenu = (props: any) => {
         </div>
       </nav>
       <div
-        className={`fixed inset-x-0 bg-white/80 backdrop-blur-lg md:hidden shadow-lg transition-all duration-300 ease-in-out ${
-          isMenuOpen ? 'opacity-100' : '-top-full opacity-0'
+        className={`fixed inset-x-0 bg-white/80 backdrop-blur-lg md:hidden shadow-lg transition-all duration-300 ease-in-out [@media(max-height:32rem)]:max-h-[calc(100dvh-var(--menue-oben))] [@media(max-height:32rem)]:overflow-y-auto ${
+          isMenuOpen ? 'opacity-100' : 'invisible -top-full opacity-0'
         }`}
         style={{
           zIndex: 'var(--z-nav-menu)',
-          top: isMenuOpen ? topOffset + 60 : undefined
+          top: isMenuOpen ? topOffset + 60 : undefined,
+          // Only low screens scroll: elsewhere it would cut off the search results below the field.
+          ['--menue-oben' as string]: `${topOffset + 60}px`,
         }}
       >
         <div className="flex flex-col px-4 py-3 space-y-4 justify-center items-center">

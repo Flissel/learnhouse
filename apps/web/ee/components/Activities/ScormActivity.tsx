@@ -19,11 +19,13 @@ interface ScormActivityProps {
   }
   course: {
     course_uuid: string
+    org_uuid?: string | null
   }
 }
 
 function ScormActivity({ activity, course }: ScormActivityProps) {
   const org = useOrg() as any
+  const orgUuid = course?.org_uuid ?? org?.org_uuid
   const session = useLHSession() as any
   const access_token = session?.data?.tokens?.access_token
 
@@ -48,16 +50,16 @@ function ScormActivity({ activity, course }: ScormActivityProps) {
 
   // Get the content URL for the SCORM entry point
   const getContentUrl = useCallback(() => {
-    if (!org?.org_uuid || !course?.course_uuid || !activity?.activity_uuid) {
+    if (!orgUuid || !course?.course_uuid || !activity?.activity_uuid) {
       return null
     }
     return getScormContentUrl(
-      org.org_uuid,
+      orgUuid,
       course.course_uuid,
       activity.activity_uuid,
       activity.content.entry_point
     )
-  }, [org?.org_uuid, course?.course_uuid, activity?.activity_uuid, activity?.content?.entry_point])
+  }, [orgUuid, course?.course_uuid, activity?.activity_uuid, activity?.content?.entry_point])
 
   // Initialize SCORM runtime
   useEffect(() => {

@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from src.core.events.database import get_db_session
+from src.db.courses.activities import Activity, ActivitySubTypeEnum, ActivityTypeEnum
 from src.db.courses.courses import Course
 from src.db.podcasts.podcasts import Podcast
 from src.db.users import APITokenUser, AnonymousUser, PublicUser
@@ -115,7 +116,7 @@ class TestContentFilesRouter:
             assert content_files._validate_content_path("safe.txt") is None
 
     async def test_check_content_access_course_and_podcast_branches(
-        self, db, org, admin_user
+        self, db, org, admin_user, mock_request
     ):
         private_course = Course(
             id=31,
@@ -168,6 +169,31 @@ class TestContentFilesRouter:
         db.add(private_podcast)
         db.add(public_podcast)
         await db.commit()
+        db.add(
+            Activity(
+                id=31,
+                name="Lesson",
+                activity_type=ActivityTypeEnum.TYPE_VIDEO,
+                activity_sub_type=ActivitySubTypeEnum.SUBTYPE_VIDEO_HOSTED,
+                published=True,
+                org_id=org.id,
+                course_id=private_course.id,
+                activity_uuid="activity_private",
+            )
+        )
+        db.add(
+            Activity(
+                id=32,
+                name="Lesson",
+                activity_type=ActivityTypeEnum.TYPE_VIDEO,
+                activity_sub_type=ActivitySubTypeEnum.SUBTYPE_VIDEO_HOSTED,
+                published=True,
+                org_id=org.id,
+                course_id=public_course.id,
+                activity_uuid="activity_public",
+            )
+        )
+        await db.commit()
 
         outsider = PublicUser(
             id=99,
@@ -187,45 +213,51 @@ class TestContentFilesRouter:
         assert not_found.value.status_code == 403
 
         await content_files._check_content_access(
-            f"orgs/{org.org_uuid}/courses/{public_course.course_uuid}/activities/a/video.mp4",
+            f"orgs/{org.org_uuid}/courses/{public_course.course_uuid}/activities/activity_public/video.mp4",
             AnonymousUser(),
             db,
+            request=mock_request,
         )
 
         with pytest.raises(Exception) as anon_private_course:
             await content_files._check_content_access(
-                f"orgs/{org.org_uuid}/courses/{private_course.course_uuid}/activities/a/video.mp4",
+                f"orgs/{org.org_uuid}/courses/{private_course.course_uuid}/activities/activity_private/video.mp4",
                 AnonymousUser(),
                 db,
+                request=mock_request,
             )
         assert anon_private_course.value.status_code == 401
 
         with pytest.raises(Exception) as wrong_org_token:
             await content_files._check_content_access(
-                f"orgs/{org.org_uuid}/courses/{private_course.course_uuid}/activities/a/video.mp4",
+                f"orgs/{org.org_uuid}/courses/{private_course.course_uuid}/activities/activity_private/video.mp4",
                 APITokenUser(org_id=org.id + 1),
                 db,
+                request=mock_request,
             )
         assert wrong_org_token.value.status_code == 403
 
         await content_files._check_content_access(
-            f"orgs/{org.org_uuid}/courses/{private_course.course_uuid}/activities/a/video.mp4",
-            APITokenUser(org_id=org.id),
+            f"orgs/{org.org_uuid}/courses/{private_course.course_uuid}/activities/activity_private/video.mp4",
+            APITokenUser(org_id=org.id, rights={"courses": {"action_read": True}}),
             db,
+            request=mock_request,
         )
 
         with pytest.raises(Exception) as no_membership_course:
             await content_files._check_content_access(
-                f"orgs/{org.org_uuid}/courses/{private_course.course_uuid}/activities/a/video.mp4",
+                f"orgs/{org.org_uuid}/courses/{private_course.course_uuid}/activities/activity_private/video.mp4",
                 outsider,
                 db,
+                request=mock_request,
             )
         assert no_membership_course.value.status_code == 403
 
         await content_files._check_content_access(
-            f"orgs/{org.org_uuid}/courses/{private_course.course_uuid}/activities/a/video.mp4",
+            f"orgs/{org.org_uuid}/courses/{private_course.course_uuid}/activities/activity_private/video.mp4",
             admin_user,
             db,
+            request=mock_request,
         )
 
         await content_files._check_content_access(

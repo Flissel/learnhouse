@@ -14,6 +14,7 @@ from src.security.rbac.rbac import (
     authorization_verify_if_user_is_anon,
 )
 from src.security.rbac.constants import ADMIN_ROLE_ID
+from src.security.org_auth import enforce_org_mfa
 from src.db.users import AnonymousUser, APITokenUser, InternalUser, PublicUser
 from src.db.user_organizations import UserOrganization
 from src.db.organizations import (
@@ -444,6 +445,9 @@ async def update_org(
     current_user: PublicUser | AnonymousUser,
     db_session: AsyncSession,
 ):
+    from src.security.auth import resolve_acting_user_id  # both import this module
+    from src.services.learning.kursleitung import darf_leitung_vergeben
+
     statement = select(Organization).where(Organization.id == org_id)
     org = (await db_session.execute(statement)).scalars().first()
 
@@ -481,6 +485,18 @@ async def update_org(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Custom scripts cannot be set on the demo organization.",
             )
+
+    # For the same reason, elsewhere only admins change them: whoever does runs code in the
+    # admins' browsers. Forms send the unchanged ones along. For an API token, its creator counts.
+    if (
+        org_object.scripts is not None
+        and org_object.scripts != (org.scripts or {})
+        and not await darf_leitung_vergeben(db_session, resolve_acting_user_id(current_user), org_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only admins of the organization can change its scripts",
+        )
 
     # Verify if the new slug is already in use
     statement = select(Organization).where(Organization.slug == org_object.slug)
@@ -2066,6 +2082,13 @@ async def rbac_check(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="User rights (admin status) : You don't have the right to perform this action",
             )
+
+        # The org's own two-factor and sign-in policies, after the role, as in ``require_org_admin``.
+        org_id = (await db_session.execute(
+            select(Organization.id).where(Organization.org_uuid == org_uuid)
+        )).scalars().first()
+        if org_id is not None:
+            await enforce_org_mfa(current_user.id, org_id, db_session)
 
 
 ## 🔒 RBAC Utils ##

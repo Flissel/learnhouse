@@ -35,6 +35,16 @@ from src.services.security.rate_limiting import (
 )
 from src.security.org_auth import is_org_member, enforce_org_mfa
 from src.security.rbac.constants import ADMIN_ROLE_ID
+from src.services.learning.austritt import (
+    admins_von,
+    anbieter_sperren,
+    entfernen_erlauben,
+    letzter_admin,
+    mitgliedschaft_beenden,
+)
+from src.services.learning.kursleitung import darf_leitung_vergeben
+from src.services.learning.verwaltung import NICHT_ERLAUBT
+from src.services.roles.grants import highest_role_id, note_demotion, require_may_assign_role
 from src.services.orgs.invites import send_invite_email
 from src.services.demo.guards import hide_other_visitors
 from src.services.orgs.orgs import (
@@ -557,7 +567,9 @@ async def remove_user_from_org(
             detail="Organization not found",
         )
 
-    # RBAC check
+    # RBAC check, again once nobody else changes who is a member
+    await rbac_check(request, org.org_uuid, current_user, "delete", db_session)
+    await anbieter_sperren(db_session, org_id)
     await rbac_check(request, org.org_uuid, current_user, "delete", db_session)
 
     statement = select(UserOrganization).where(
@@ -571,19 +583,15 @@ async def remove_user_from_org(
             detail="User not found",
         )
 
-    # Check if user is the last admin
-    statement = select(UserOrganization).where(
-        UserOrganization.org_id == org.id, UserOrganization.role_id == ADMIN_ROLE_ID
-    )
-    admins = (await db_session.execute(statement)).scalars().all()
-
-    if len(admins) == 1 and admins[0].user_id == user_id:
+    if await letzter_admin(db_session, org_id, [user_id]):
         raise HTTPException(
             status_code=400,
             detail="You can't remove the last admin of the organization",
         )
 
-    await db_session.delete(user_org)
+    akteur_id = resolve_acting_user_id(current_user)
+    await entfernen_erlauben(db_session, akteur_id, org_id, [user_id])
+    await mitgliedschaft_beenden(db_session, user_id, org_id, akteur_id=akteur_id, entfernt=True)
     await db_session.commit()
 
     from src.routers.users import _invalidate_session_cache
@@ -617,6 +625,7 @@ async def leave_org(
     if not org:
         raise HTTPException(status_code=404, detail="Organization not found")
 
+    await anbieter_sperren(db_session, org_id)
     user_org = (await db_session.execute(
         select(UserOrganization).where(
             UserOrganization.user_id == user_id, UserOrganization.org_id == org.id
@@ -626,18 +635,13 @@ async def leave_org(
         raise HTTPException(status_code=404, detail="You are not a member of this organization")
 
     # The last admin can't just walk away — they'd orphan the org.
-    admins = (await db_session.execute(
-        select(UserOrganization).where(
-            UserOrganization.org_id == org.id, UserOrganization.role_id == ADMIN_ROLE_ID
-        )
-    )).scalars().all()
-    if len(admins) == 1 and admins[0].user_id == user_id:
+    if await letzter_admin(db_session, org_id, [user_id]):
         raise HTTPException(
             status_code=400,
             detail="You are the last admin of this organization. Transfer ownership or delete the organization instead.",
         )
 
-    await db_session.delete(user_org)
+    await mitgliedschaft_beenden(db_session, user_id, org_id, akteur_id=user_id, entfernt=False)
     await db_session.commit()
 
     from src.routers.users import _invalidate_session_cache
@@ -670,21 +674,14 @@ async def remove_batch_users_from_org(
             detail="Organization not found",
         )
 
-    # RBAC check
-    await rbac_check(request, org.org_uuid, current_user, "delete", db_session)
-
     enforce_batch_size_limit(len(user_ids), "users")
 
-    # Get all admins for last-admin protection
-    admin_statement = select(UserOrganization).where(
-        UserOrganization.org_id == org.id, UserOrganization.role_id == ADMIN_ROLE_ID
-    )
-    admins = (await db_session.execute(admin_statement)).scalars().all()
-    admin_ids = {a.user_id for a in admins}
+    # RBAC check, again once nobody else changes who is a member
+    await rbac_check(request, org.org_uuid, current_user, "delete", db_session)
+    await anbieter_sperren(db_session, org_id)
+    await rbac_check(request, org.org_uuid, current_user, "delete", db_session)
 
-    # Check if removing these users would remove all admins
-    remaining_admins = admin_ids - set(user_ids)
-    if len(admin_ids) > 0 and len(remaining_admins) == 0:
+    if await letzter_admin(db_session, org_id, user_ids):
         raise HTTPException(
             status_code=400,
             detail="Cannot remove all admins from the organization",
@@ -700,8 +697,11 @@ async def remove_batch_users_from_org(
         user_orgs_to_remove = []
 
     removed_count = len(user_orgs_to_remove)
-    for user_org in user_orgs_to_remove:
-        await db_session.delete(user_org)
+    akteur_id = resolve_acting_user_id(current_user)
+    leaving = {user_org.user_id for user_org in user_orgs_to_remove}
+    await entfernen_erlauben(db_session, akteur_id, org_id, leaving)
+    for uid in leaving:
+        await mitgliedschaft_beenden(db_session, uid, org_id, akteur_id=akteur_id, entfernt=True)
 
     await db_session.commit()
 
@@ -722,7 +722,9 @@ async def remove_all_users_from_org(
     current_user: PublicUser | AnonymousUser,
 ):
     """
-    Remove every member from the organization except the caller.
+    Remove every member from the organization except the caller and superadmins.
+
+    Only superadmins and admins of the organization may do this.
 
     The organization and all of its content are kept intact. The acting admin
     is preserved so the org is never left without an administrator. Use the
@@ -737,21 +739,28 @@ async def remove_all_users_from_org(
             detail="Organization not found",
         )
 
-    # RBAC check
+    # RBAC check, again once nobody else changes who is a member
+    await rbac_check(request, org.org_uuid, current_user, "delete", db_session)
+    await anbieter_sperren(db_session, org_id)
     await rbac_check(request, org.org_uuid, current_user, "delete", db_session)
 
     # Keep the caller so the org always retains at least one admin.
     keep_user_id = resolve_acting_user_id(current_user)
+    if not await darf_leitung_vergeben(db_session, keep_user_id, org_id):
+        raise HTTPException(status_code=403, detail=NICHT_ERLAUBT)
 
     remove_stmt = select(UserOrganization).where(
         UserOrganization.org_id == org.id,
         UserOrganization.user_id != keep_user_id,
+        UserOrganization.user_id.not_in(select(User.id).where(User.is_superadmin.is_(True))),
     )
     user_orgs_to_remove = (await db_session.execute(remove_stmt)).scalars().all()
 
     removed_user_ids = [uo.user_id for uo in user_orgs_to_remove]
-    for user_org in user_orgs_to_remove:
-        await db_session.delete(user_org)
+    leaving = set(removed_user_ids)
+    await entfernen_erlauben(db_session, keep_user_id, org_id, leaving)
+    for uid in leaving:
+        await mitgliedschaft_beenden(db_session, uid, org_id, akteur_id=keep_user_id, entfernt=True)
 
     await db_session.commit()
 
@@ -797,23 +806,22 @@ async def update_user_role(
     # RBAC check
     await rbac_check(request, org.org_uuid, current_user, "update", db_session)
 
-    # Check if user is the last admin and if the new role is not admin
-    statement = select(UserOrganization).where(
-        UserOrganization.org_id == org.id, UserOrganization.role_id == ADMIN_ROLE_ID
-    )
-    admins = (await db_session.execute(statement)).scalars().all()
+    # Enforce the admin-seat limit: promoting a user into a dashboard-access
+    # role must respect the org's plan seat cap. Demotions and admin->admin
+    # swaps are never blocked (see the helper).
+    await enforce_admin_seat_limit_for_role_change(org.id, user_id, role, db_session)
 
-    if not admins:
+    # From here on nobody else changes who is a member; who may do this is asked again
+    await anbieter_sperren(db_session, org_id)
+    await rbac_check(request, org.org_uuid, current_user, "update", db_session)
+
+    if not await admins_von(db_session, org_id):
         raise HTTPException(
             status_code=400,
             detail="There is no admin in the organization",
         )
 
-    if (
-        len(admins) == 1
-        and admins[0].user_id == user_id
-        and str(role_uuid) != "role_global_admin"
-    ):
+    if str(role_uuid) != "role_global_admin" and await letzter_admin(db_session, org_id, [user_id]):
         raise HTTPException(
             status_code=400,
             detail="Organization must have at least one admin",
@@ -822,28 +830,28 @@ async def update_user_role(
     statement = select(UserOrganization).where(
         UserOrganization.user_id == user_id, UserOrganization.org_id == org.id
     )
-    user_org = (await db_session.execute(statement)).scalars().first()
+    user_orgs = (await db_session.execute(statement)).scalars().all()
 
-    if not user_org:
+    if not user_orgs:
         raise HTTPException(
             status_code=404,
             detail="User not found",
         )
 
-    # Enforce the admin-seat limit: promoting a user into a dashboard-access
-    # role must respect the org's plan seat cap. Demotions and admin->admin
-    # swaps are never blocked (see the helper).
-    await enforce_admin_seat_limit_for_role_change(org.id, user_id, role, db_session)
+    # SECURITY: rbac_check lets maintainers through; what they may hand out is decided here
+    await require_may_assign_role(
+        db_session, resolve_acting_user_id(current_user), org.id, role, highest_role_id(user_orgs)
+    )
 
     if role_id is not None:
-        user_org.role_id = role_id
+        await note_demotion(db_session, user_id, org.id, user_orgs, role)
+        for user_org in user_orgs:
+            user_org.role_id = role_id
 
-    db_session.add(user_org)
     await db_session.commit()
-    await db_session.refresh(user_org)
 
     from src.routers.users import _invalidate_session_cache
-    _invalidate_session_cache(user_org.user_id)
+    _invalidate_session_cache(user_id)
 
     await dispatch_webhooks(
         event_name="user_role_changed",

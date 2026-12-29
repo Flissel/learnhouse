@@ -1,10 +1,13 @@
 import React, { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
-import { useOrg, useOrgMembership } from '@components/Contexts/OrgContext'
+import { useOrg } from '@components/Contexts/OrgContext'
+import BeitrittHinweis from './BeitrittHinweis'
+import type { KursAnbieter } from '@/lib/learning/beitritt'
+import FremdesAngebot from './FremdesAngebot'
 import { getUriWithOrg } from '@services/config/config'
 import { getOffersByResource } from '@services/payments/offers'
-import { LogIn, LogOut, ShoppingCart, Lock, UserPlus } from 'lucide-react'
+import { LogIn, LogOut, ShoppingCart, Lock } from 'lucide-react'
 import { removeCourse, startCourse } from '@services/courses/activity'
 import { revalidateTags, asArray } from '@services/utils/ts/requests'
 import UserAvatar from '../../UserAvatar'
@@ -53,9 +56,7 @@ interface Course {
 interface CourseActionsMobileProps {
   courseuuid: string
   orgslug: string
-  course: Course & {
-    org_id: number
-  }
+  course: Course & KursAnbieter
   trailData?: any
 }
 
@@ -129,10 +130,16 @@ const MultipleAuthors = ({ authors }: { authors: Author[] }) => {
   )
 }
 
-const CourseActionsMobile = ({ courseuuid, orgslug, course, trailData }: CourseActionsMobileProps) => {
+const CourseActionsMobile = (props: CourseActionsMobileProps) => (
+  <>
+    <BeitrittHinweis className="mt-6 mx-2" course={props.course} orgslug={props.orgslug} />
+    <KursAktionen {...props} />
+  </>
+)
+
+const KursAktionen = ({ courseuuid, orgslug, course, trailData }: CourseActionsMobileProps) => {
   const router = useRouter()
   const session = useLHSession() as any
-  const { isUserPartOfTheOrg } = useOrgMembership()
   const org = useOrg() as any
   const queryClient = useQueryClient()
   const { track } = useLHAnalytics('learner')
@@ -151,9 +158,9 @@ const CourseActionsMobile = ({ courseuuid, orgslug, course, trailData }: CourseA
 
   // Public endpoint — no auth needed, works for unauthenticated visitors too
   const { data: offersResult, isLoading } = useQuery({
-    queryKey: ['offers', 'by-resource', org?.id, resourceUuid],
-    queryFn: () => getOffersByResource(org.id, resourceUuid!),
-    enabled: !!org && !!resourceUuid,
+    queryKey: ['offers', 'by-resource', course.org_id, resourceUuid],
+    queryFn: () => getOffersByResource(course.org_id, resourceUuid!),
+    enabled: !!course.org_id && !!resourceUuid,
     staleTime: 60_000,
   });
   const linkedOffers: any[] = asArray(offersResult);
@@ -168,24 +175,18 @@ const CourseActionsMobile = ({ courseuuid, orgslug, course, trailData }: CourseA
       return
     }
 
-    // Check if user is part of the organization
-    if (!isUserPartOfTheOrg) {
-      router.push(getUriWithOrg(orgslug, '/signup'))
-      return
-    }
-
     setIsActionLoading(true)
     try {
       if (isStarted) {
         await removeCourse('course_' + courseuuid, orgslug, session.data?.tokens?.access_token)
         await revalidateTags(['courses'], orgslug)
-        queryClient.invalidateQueries({ queryKey: queryKeys.trail.org(org.id) })
+        queryClient.invalidateQueries({ queryKey: queryKeys.trail.org(course.org_id) })
         track(AnalyticsEvent.CourseLeft, { course_uuid: cleanCourseUuid })
         router.refresh()
       } else {
         await startCourse('course_' + courseuuid, orgslug, session.data?.tokens?.access_token)
         await revalidateTags(['courses'], orgslug)
-        queryClient.invalidateQueries({ queryKey: queryKeys.trail.org(org.id) })
+        queryClient.invalidateQueries({ queryKey: queryKeys.trail.org(course.org_id) })
         track(AnalyticsEvent.CourseStarted, {
           course_uuid: cleanCourseUuid,
           total_activities: course.chapters?.reduce((acc: number, chapter: any) => acc + chapter.activities.length, 0) || 0,
@@ -217,32 +218,6 @@ const CourseActionsMobile = ({ courseuuid, orgslug, course, trailData }: CourseA
 
   if (isLoading) {
     return <div className="animate-pulse h-16 bg-gray-100 rounded-lg mt-4 mb-8" />
-  }
-
-  // Show join organization prompt for authenticated users who are not part of the org
-  if (session.data?.user && !isUserPartOfTheOrg) {
-    return (
-      <div className="bg-white/90 backdrop-blur-sm shadow-md shadow-gray-300/25 outline outline-1 outline-neutral-200/40 rounded-lg overflow-hidden p-4 my-6 mx-2">
-        <div className="flex flex-col space-y-3">
-          <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg">
-            <div className="flex items-center gap-2">
-              <UserPlus className="w-4 h-4 text-amber-800" />
-              <span className="text-amber-800 text-sm font-semibold">{t('courses.join_org_required')}</span>
-            </div>
-            <p className="text-amber-700 text-xs mt-1">
-              {t('courses.join_org_required_description')}
-            </p>
-          </div>
-          <a
-            href={getUriWithOrg(orgslug, '/signup')}
-            className="w-full py-2 px-4 rounded-lg bg-neutral-900 text-white font-semibold text-sm hover:bg-neutral-800 transition-colors flex items-center justify-center gap-2"
-          >
-            <UserPlus className="w-4 h-4" />
-            {t('courses.join_organization')}
-          </a>
-        </div>
-      </div>
-    )
   }
 
   // Filter active authors and sort by role priority
@@ -295,7 +270,7 @@ const CourseActionsMobile = ({ courseuuid, orgslug, course, trailData }: CourseA
                     )}
                   </button>
                 </>
-              ) : (
+              ) : org && org.id !== course.org_id ? <FremdesAngebot anbieter={course.org_name} /> : (
                 <>
                   <div className="p-3 bg-gray-50 border border-gray-200 rounded-lg">
                     <div className="flex items-center gap-2">

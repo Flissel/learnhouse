@@ -5,7 +5,7 @@ import { removeCourse } from '@services/courses/activity'
 import { getCourseMetadata } from '@services/courses/courses'
 import { getCourseThumbnailMediaDirectory } from '@services/media/media'
 import { revalidateTags } from '@services/utils/ts/requests'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import { getUserCertificates } from '@services/courses/certifications'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
@@ -25,6 +25,7 @@ function TrailCourseElement(props: TrailCourseElementProps) {
   const { t } = useTranslation()
   const org = useOrg() as any
   const session = useLHSession() as any;
+  const person = usePerson();
   const access_token = session?.data?.tokens?.access_token;
   const courseid = props.course.course_uuid.replace('course_', '')
   const course = props.course
@@ -41,8 +42,9 @@ function TrailCourseElement(props: TrailCourseElementProps) {
   const queryClient = useQueryClient()
 
   const handleMouseEnter = () => {
+    if (person === undefined) return
     queryClient.prefetchQuery({
-      queryKey: queryKeys.courses.meta(courseid),
+      queryKey: queryKeys.courses.metaFor(courseid, person),
       queryFn: () => getCourseMetadata(courseid, {}, access_token, { slim: true }),
       staleTime: 60_000,
     })

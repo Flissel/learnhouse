@@ -8,6 +8,7 @@ import { OrgProvider } from '@components/Contexts/OrgContext'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 import { useTranslation } from 'react-i18next'
 import { preloadComponentsForContent } from './editorPreload'
+import { darfSchreiben, WIEDER_ANMELDEN } from '@/lib/auth/schreibschutz'
 import { useLHAnalytics, AnalyticsEvent } from '@services/analytics'
 
 /**
@@ -57,7 +58,14 @@ export interface ConflictInfo {
   lastModifiedAt: string | null
 }
 
+/** Why there is nothing to compare: not readable for this person or plan, no longer signed in, or no usable answer. */
+type OhneVergleich = 'nicht lesbar' | 'abgemeldet' | 'ungeprüft'
+
+const UNGEPRUEFT_ID = 'versionsstand-ungeprueft'
+
 interface EditorWrapperProps {
+  /** The token of whoever opened the editor, undefined while there is none to save with. */
+  accessToken: string | undefined
   content: string
   activity: any
   course: any
@@ -69,7 +77,7 @@ function EditorWrapper(props: EditorWrapperProps): JSX.Element {
   const { t } = useTranslation()
   const { track } = useLHAnalytics('editor')
   const session = useLHSession() as any
-  const access_token = session?.data?.tokens?.access_token;
+  const access_token = props.accessToken;
 
   // Track the current version we loaded with
   const [localVersion, setLocalVersion] = React.useState<number>(
@@ -104,14 +112,17 @@ function EditorWrapper(props: EditorWrapperProps): JSX.Element {
   }, [normalizedContent]);
 
   // Check for remote changes (conflict detection)
-  const checkForConflicts = React.useCallback(async (): Promise<ConflictInfo | null> => {
-    if (!access_token) return null;
+  const versionVergleichen = React.useCallback(async (): Promise<ConflictInfo | OhneVergleich> => {
+    if (!access_token) return 'abgemeldet';
 
     try {
-      const remoteState = await getActivityState(
+      const { success, status, data: remoteState } = await getActivityState(
         props.activity.activity_uuid,
         access_token
       );
+      if (status === 401) return 'abgemeldet';
+      if (status >= 400 && status < 500) return 'nicht lesbar';
+      if (!success || typeof remoteState?.current_version !== 'number') return 'ungeprüft';
 
       // Check if remote version is newer than our local version
       const hasConflict = remoteState.current_version > localVersion;
@@ -125,9 +136,16 @@ function EditorWrapper(props: EditorWrapperProps): JSX.Element {
       };
     } catch (error) {
       console.error('Error checking for conflicts:', error);
-      return null;
+      return 'ungeprüft';
     }
   }, [props.activity.activity_uuid, access_token, localVersion]);
+
+  const checkForConflicts = React.useCallback(async (): Promise<ConflictInfo | null> => {
+    const vergleich = await versionVergleichen();
+    return typeof vergleich === 'string' ? null : vergleich;
+  }, [versionVergleichen]);
+
+  React.useEffect(() => () => toast.remove(UNGEPRUEFT_ID), []);
 
   // Fetch remote content for merging
   const fetchRemoteContent = React.useCallback(async () => {
@@ -146,11 +164,33 @@ function EditorWrapper(props: EditorWrapperProps): JSX.Element {
     }
   }, [props.activity.activity_uuid, access_token]);
 
-  async function setContent(content: any, forceOverwrite: boolean = false) {
+  // `trotzdem` saves what the editor holds by then, without the check.
+  async function setContent(content: any, forceOverwrite: boolean = false, trotzdem?: () => void) {
+    toast.remove(UNGEPRUEFT_ID);
+    if (!darfSchreiben(access_token, toast.error)) return { hasConflict: false, result: null };
+
     // Check for conflicts before saving (unless force overwrite)
     if (!forceOverwrite) {
-      const conflictInfo = await checkForConflicts();
-      if (conflictInfo?.hasConflict) {
+      const conflictInfo = await versionVergleichen();
+      if (conflictInfo === 'abgemeldet') {
+        toast.error(WIEDER_ANMELDEN);
+        return { hasConflict: false, result: null };
+      }
+      if (conflictInfo === 'ungeprüft') {
+        toast.error(
+          <span>
+            Es ließ sich nicht prüfen, ob jemand anderes die Lektion geändert hat. Es wurde nichts gespeichert, Ihr Text bleibt hier stehen.
+            {trotzdem && (
+              <button type="button" onClick={trotzdem} className="mt-2 block font-medium underline">
+                Trotzdem speichern
+              </button>
+            )}
+          </span>,
+          { id: UNGEPRUEFT_ID, duration: 20_000 }
+        );
+        return { hasConflict: false, result: null };
+      }
+      if (conflictInfo !== 'nicht lesbar' && conflictInfo.hasConflict) {
         // Don't save if there's a conflict - the UI will handle this
         toast.error(
           t('editor.versioning.conflict.detected', {

@@ -116,8 +116,9 @@ class LearningLink(SQLModel, table=True):
 
 
 class LearningEntfernung(SQLModel, table=True):
-    """A person was removed from a provider; links created before ``entfernt_am`` no longer
-    admit her there. One note per person and provider, moved forward on a new removal."""
+    """A person was removed from a provider, or given a lower role there, at ``entfernt_am``: for her
+    no link created up to then counts any more, whatever it gives. One note per person and provider,
+    moved forward each time."""
 
     __tablename__ = "learning_entfernung"
 

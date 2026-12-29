@@ -13,6 +13,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.db.user_organizations import UserOrganization
 from src.db.roles import Role
+from src.db.users import AnonymousUser, APITokenUser, PublicUser
 from src.security.superadmin import is_user_superadmin
 from src.security.rbac.constants import ADMIN_OR_MAINTAINER_ROLE_IDS
 
@@ -69,7 +70,9 @@ async def get_user_org_role(user_id: int, org_id: int, db_session: AsyncSession)
     return (await db_session.execute(statement)).scalars().first()
 
 
-async def enforce_org_mfa(user_id: int, org_id: int, db_session: AsyncSession) -> None:
+async def enforce_org_mfa(
+    user_id: int, org_id: int, db_session: AsyncSession, count_join_date: bool = True
+) -> None:
     """Apply the org's per-access session policies, if it has any.
 
     Despite the historical name, this is the single seam through which **all**
@@ -86,11 +89,14 @@ async def enforce_org_mfa(user_id: int, org_id: int, db_session: AsyncSession) -
     plain predicates used to *shape* results (search scoping, admin-only fields),
     and raising from inside them would turn a presentation decision into a 403.
     Both policies are no-ops under default config.
+
+    ``count_join_date=False``: no fresh two-factor grace period for a recent (re)join, see
+    :func:`src.services.orgs.mfa_policy.evaluate_mfa_compliance`.
     """
     from src.services.orgs.mfa_policy import enforce_org_mfa_policy
     from src.services.orgs.auth_policy import enforce_org_auth_policy
 
-    await enforce_org_mfa_policy(db_session, user_id, org_id)
+    await enforce_org_mfa_policy(db_session, user_id, org_id, count_join_date)
     await enforce_org_auth_policy(db_session, user_id, org_id)
 
 
@@ -167,3 +173,20 @@ async def require_org_role_permission(
     # earlier would also mean issuing DB queries in the middle of the role
     # lookup, which is both wasteful and surprising.
     await enforce_org_mfa(user_id, org_id, db_session)
+
+
+async def require_create_permission_in_org(
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    org_id: int,
+    db_session: AsyncSession,
+    resource: str,
+) -> None:
+    """Pin the right to create a resource to the org it is created in.
+
+    To be called after the RBAC check on a placeholder such as ``course_x``: that names no
+    org, so a role held in any org satisfies it. The RBAC check already covers the rights of
+    an API token; the role of the person who made the token does not count.
+    """
+    if isinstance(current_user, APITokenUser):
+        return
+    await require_org_role_permission(current_user.id, org_id, db_session, resource, "action_create")

@@ -775,17 +775,16 @@ async def api_admin_get_user_certificates(
     response_model=UserRead,
     summary="Provision a user",
     description=(
-        "Create a user and attach them to the organization in one call. Designed "
+        "Create a user in the organization in one call. Designed "
         "for SSO/JIT provisioning — the user's email is auto-verified and the "
-        "normal email-verification flow is skipped. If a user with the given "
-        "email already exists in another organization, they are attached to this "
-        "org (idempotent); the password/username/name fields in the request are "
-        "ignored in that case."
+        "normal email-verification flow is skipped. An account that already exists "
+        "is never attached to the org: invite the person instead."
     ),
     responses={
-        200: {"description": "User created or attached to the org. Returns the user.", "model": UserRead},
+        200: {"description": "User created. Returns the user.", "model": UserRead},
         400: {"description": "Email already in this org, duplicate username, weak password, or invalid role_id"},
         403: {"description": "Member limit reached, feature disabled, role belongs to another org, role is elevated (Admin/Maintainer), or token creator lacks privilege"},
+        409: {"description": "An account with this email already exists outside this org"},
         429: {"description": "Too many provisioning requests for this token"},
     },
 )

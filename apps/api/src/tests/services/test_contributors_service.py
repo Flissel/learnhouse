@@ -303,7 +303,7 @@ class TestGetCourseContributors:
                 db,
             )
 
-        mock_access.assert_awaited_once()
+        assert mock_access.await_count == 2  # READ to see them, UPDATE for their account data
         assert len(result) == 1
         assert result[0]["user_id"] == contributor_user.id
         assert result[0]["authorship"] == ResourceAuthorshipEnum.CONTRIBUTOR

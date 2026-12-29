@@ -216,6 +216,52 @@ class TestGetCourseMeta:
         mock_set_cache.assert_called_once_with("course_test", True, result.model_dump())
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("signed_in", [True, False])
+    async def test_get_course_meta_carries_the_course_s_own_provider(
+        self, db, org, other_org, admin_user, mock_request, signed_in
+    ):
+        """Files of a course lie below its provider, whichever provider is opened."""
+        foreign = Course(
+            name="Foreign Course",
+            description="",
+            public=True,
+            published=True,
+            open_to_contributors=False,
+            org_id=other_org.id,
+            course_uuid="course_foreign",
+            creation_date=str(datetime.now()),
+            update_date=str(datetime.now()),
+        )
+        db.add(foreign)
+        await db.commit()
+
+        with patch(
+            "src.services.courses.courses.check_resource_access",
+            new_callable=AsyncMock,
+        ), patch(
+            "src.services.courses.cache.get_cached_course_meta",
+            return_value=None,
+        ), patch(
+            "src.services.courses.cache.set_cached_course_meta",
+        ), patch(
+            "src.services.courses.chapters.get_course_chapters",
+            new_callable=AsyncMock,
+            return_value=[],
+        ):
+            result = await get_course_meta(
+                mock_request,
+                "course_foreign",
+                False,
+                admin_user if signed_in else AnonymousUser(),
+                db,
+                slim=True,
+            )
+
+        assert result.org_id == other_org.id
+        assert result.org_name == other_org.name
+        assert result.org_uuid == "org_other"
+
+    @pytest.mark.asyncio
     async def test_get_course_meta_skips_chapters_when_course_id_missing(
         self, org, mock_request, admin_user
     ):
@@ -1198,6 +1244,12 @@ class TestCourseMutationsAndRights:
     ):
         with patch(
             "src.services.courses.courses.check_resource_access",
+            new_callable=AsyncMock,
+        ), patch(
+            "src.services.courses.courses.require_create_permission_in_org",
+            new_callable=AsyncMock,
+        ), patch(
+            "src.services.learning.anlegen.require_create_permission_in_org",
             new_callable=AsyncMock,
         ), patch(
             "src.services.courses.courses.check_limits_with_usage"

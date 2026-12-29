@@ -260,7 +260,7 @@ const CourseEndView: React.FC<CourseEndViewProps> = ({
               <img
                 className="w-[200px] h-[114px] rounded-lg shadow-md object-cover"
                 src={`${getCourseThumbnailMediaDirectory(
-                  org?.org_uuid,
+                  course?.org_uuid ?? org?.org_uuid,
                   courseUuid,
                   thumbnailImage
                 )}`}
@@ -371,7 +371,7 @@ const CourseEndView: React.FC<CourseEndViewProps> = ({
               <img
                 className="w-[200px] h-[114px] rounded-lg shadow-md object-cover"
                 src={`${getCourseThumbnailMediaDirectory(
-                  org?.org_uuid,
+                  course?.org_uuid ?? org?.org_uuid,
                   courseUuid,
                   thumbnailImage
                 )}`}

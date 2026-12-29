@@ -402,17 +402,18 @@ async def test_privater_kurs_mit_gruppe_nur_fuer_mitglieder(db, org, leute, kurs
     assert _titel(await kurse_der_person(mock_request, db, person_a)) == ["Kurs Gruppe"]
 
 
-async def test_unveroeffentlichter_kurs_mit_gruppe_wie_kursseite(db, org, leute, kurs_intern, mock_request) -> None:
+async def test_unveroeffentlichter_kurs_mit_gruppe_fehlt(db, org, leute, kurs_intern, mock_request) -> None:
+    """Also for the Admin, who may open the draft on its course page."""
     mitglied, admin_a = leute["person_a"], leute["admin_a"]
     _, token = await gruppe_anlegen(db, leute["leiter_a"], org.id, kurs_intern.course_uuid, "Montag")
     await link_einloesen(db, token, mitglied)
     await link_einloesen(db, token, admin_a)
     assert await kurse_der_person(mock_request, db, mitglied) == []
-    assert _titel(await kurse_der_person(mock_request, db, admin_a)) == ["Kurs Intern"]
+    assert await kurse_der_person(mock_request, db, admin_a) == []
 
 
 async def test_kursliste_entscheidet_wie_die_kursseite(db, org, leute) -> None:
-    """Every candidate (published, or in one of her groups) is listed exactly if ``get_course`` opens it."""
+    """Every published course is listed exactly if ``get_course`` opens it, an unpublished one never."""
     leiter_a = leute["leiter_a"]
     personen = {
         "root": leute["root"],
@@ -438,7 +439,7 @@ async def test_kursliste_entscheidet_wie_die_kursseite(db, org, leute) -> None:
                               authorship_status=ResourceAuthorshipStatusEnum.ACTIVE,
                               creation_date=now, update_date=now))
     await db.commit()
-    # An unpublished course is a candidate only through a group: there everyone but the outsider is a member.
+    # Everyone but the outsider is a member of the unpublished course's group.
     in_gruppe = {"privat mit Gruppe": ["gruppenmitglied"], "oeffentlich mit Gruppe": ["gruppenmitglied"],
                  "unveroeffentlicht mit Gruppe": [p for p in personen if p != "ausserhalb"]}
     for kursname, mitglieder in in_gruppe.items():
@@ -453,9 +454,8 @@ async def test_kursliste_entscheidet_wie_die_kursseite(db, org, leute) -> None:
             return False
         return True
 
-    kandidaten = {(p, k) for p in personen for k, kurs in kurse.items()
-                  if kurs.published or p in in_gruppe[k]}
-    assert len(kandidaten) == len(personen) * 3 + 5  # all but (ausserhalb, unveroeffentlicht mit Gruppe)
+    kandidaten = {(p, k) for p in personen for k, kurs in kurse.items() if kurs.published}
+    assert len(kandidaten) == len(personen) * 3
     offen = {(p, k) for p, k in kandidaten if await kursseite_offen(personen[p], kurse[k])}
     namen = {kurs.course_uuid: k for k, kurs in kurse.items()}
     gelistet = {(p, namen[eintrag.course_uuid]) for p, person in personen.items()
@@ -463,10 +463,7 @@ async def test_kursliste_entscheidet_wie_die_kursseite(db, org, leute) -> None:
 
     assert gelistet == offen
     # Both answers occur, so the comparison cannot hold by listing (or refusing) everything.
-    assert kandidaten - offen == {
-        ("kursleiter", "privat mit Gruppe"), ("ausserhalb", "privat mit Gruppe"),
-        ("kursleiter", "unveroeffentlicht mit Gruppe"), ("gruppenmitglied", "unveroeffentlicht mit Gruppe"),
-    }
+    assert kandidaten - offen == {("kursleiter", "privat mit Gruppe"), ("ausserhalb", "privat mit Gruppe")}
 
 
 async def test_verwaltbare_kurse_wie_gruppe_anlegen(
@@ -482,7 +479,7 @@ async def test_verwaltbare_kurse_wie_gruppe_anlegen(
     await link_einloesen(db, token, person_a)
     _, token_intern = await gruppe_anlegen(db, leiter_a, org.id, kurs_intern.course_uuid, "Intern")
 
-    assert _titel(await kurse_der_person(mock_request, db, leiter_a)) == ["Kurs A"]
+    assert _titel(await kurse_der_person(mock_request, db, leiter_a)) == ["Kurs A", "Kurs ohne Kennung"]
     angeboten = await verwaltbare_kurse(db, leiter_a)
     assert [(k.course_uuid, k.titel, k.org_id) for k in angeboten] == [
         (kurs_a.course_uuid, "Kurs A", org.id), (kurs_gruppe.course_uuid, "Kurs Gruppe", org.id)]

@@ -31,9 +31,13 @@ from src.db.resource_authors import (
     ResourceAuthorshipStatusEnum,
 )
 from src.db.users import PublicUser, AnonymousUser, APITokenUser
+from src.security.auth import resolve_acting_user_id
 from src.security.file_validation import EXT_TO_CANONICAL_MIME, MIME_TO_SAFE_EXT
+from src.security.org_auth import require_org_membership, require_org_role_permission
 from src.security.rbac import check_resource_access, AccessAction
 from src.security.features_utils.usage import check_limits_with_usage, increase_feature_usage
+from src.services.courses.uebungsdatenbank import datenbanken_umziehen
+from src.services.learning.anlegen import anlegen_sperren
 
 from .models import (
     ImportAnalysisResponse,
@@ -80,6 +84,8 @@ _UUID_RE = re.compile(
 IMPORTABLE_EXTENSIONS = frozenset(MIME_TO_SAFE_EXT.values()) | {
     'jpeg', 'ico', 'mov', 'avi', 'mkv', 'aac', 'flac',
     'm3u8', 'ts', 'vtt', 'srt', 'txt', 'json',
+    # Databases of code playground blocks, stored under these names by older versions
+    'sqlite', 'db',
 }
 
 
@@ -195,6 +201,30 @@ def _safe_manifest_join(extract_dir: str, manifest_path: Optional[str]) -> Optio
     return target
 
 
+async def _require_import_permission(
+    request: Request,
+    org_id: int,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    db_session: AsyncSession,
+) -> None:
+    """The caller may create courses in the target org.
+
+    ``course_x`` names no org, so on its own a role held in any org would count.
+    """
+    await check_resource_access(request, db_session, current_user, "course_x", AccessAction.CREATE)
+    if isinstance(current_user, APITokenUser):
+        # The token's own rights were checked above; it stays within its org.
+        if current_user.org_id != org_id:
+            raise HTTPException(status_code=403, detail="API token does not belong to this organization")
+        # The person behind it must still belong there. anlegen_sperren asks again, but only
+        # once the files are copied.
+        await require_org_membership(resolve_acting_user_id(current_user), org_id, db_session)
+        return
+    await require_org_role_permission(
+        resolve_acting_user_id(current_user), org_id, db_session, "courses", "action_create"
+    )
+
+
 async def analyze_import_package(
     request: Request,
     zip_file: UploadFile,
@@ -213,7 +243,7 @@ async def analyze_import_package(
         raise HTTPException(status_code=404, detail="Organization not found")
 
     # RBAC check - user needs create permission for courses
-    await check_resource_access(request, db_session, current_user, "course_x", AccessAction.CREATE)
+    await _require_import_permission(request, org_id, current_user, db_session)
 
     # Create temp directory for extraction
     temp_id = str(uuid4())
@@ -451,7 +481,7 @@ async def import_courses(
     organization_uuid = organization.org_uuid
 
     # RBAC check - user needs create permission for courses
-    await check_resource_access(request, db_session, current_user, "course_x", AccessAction.CREATE)
+    await _require_import_permission(request, org_id, current_user, db_session)
 
     # temp_id is client-supplied here: validate it as the UUID analyze minted
     # and resolve every derived path back into TEMP_IMPORT_DIR before it reaches
@@ -664,6 +694,53 @@ async def _import_single_course(
     db_session.add(new_course)
     await db_session.flush()
 
+    # Import chapters
+    chapters_dir = os.path.join(course_path, "chapters")
+    if os.path.exists(chapters_dir):
+        # Get chapter order from JSON files
+        chapter_items = []
+        for chapter_uuid_dir in os.listdir(chapters_dir):
+            chapter_dir_path = os.path.join(chapters_dir, chapter_uuid_dir)
+            chapter_json_path = os.path.join(chapter_dir_path, "chapter.json")
+            if os.path.isdir(chapter_dir_path) and os.path.exists(chapter_json_path):
+                with open(chapter_json_path, 'r', encoding="utf-8") as f:
+                    chapter_data = json.load(f)
+                chapter_items.append((chapter_uuid_dir, chapter_data))
+
+        # Sort by order
+        chapter_items.sort(key=lambda x: x[1].get("order", 0))
+
+        imported: list[tuple[str, Activity]] = []
+        for original_chapter_uuid, chapter_data in chapter_items:
+            await _import_chapter(
+                chapter_path=os.path.join(chapters_dir, original_chapter_uuid),
+                chapter_data=chapter_data,
+                new_course=new_course,
+                new_course_path=new_course_path,
+                organization=organization,
+                db_session=db_session,
+                imported=imported,
+            )
+
+        # Playground blocks use the databases of the package. Only now, because a block may
+        # use one of another lesson of the course.
+        activity_uuid_map = {old: new.activity_uuid for old, new in imported}
+        for original_activity_uuid, new_activity in imported:
+            new_activity.content = datenbanken_umziehen(
+                new_activity.content,
+                lektion=new_activity.activity_uuid,
+                lektionen={**activity_uuid_map, original_activity_uuid: new_activity.activity_uuid},
+                kurs_pfad=new_course_path.removeprefix("content/"),
+                vorhanden=lambda pfad: os.path.isfile(f"content/{pfad}"),
+                fremde_behalten=False,
+            )
+            db_session.add(new_activity)
+        await db_session.flush()
+
+    # Last, after all files are copied: whoever was removed meanwhile is refused, and the caller
+    # takes back the course and its files
+    await anlegen_sperren(db_session, current_user, organization.id)
+
     # Create resource author
     if isinstance(current_user, APITokenUser):
         author_user_id = current_user.created_by_user_id
@@ -681,32 +758,6 @@ async def _import_single_course(
     db_session.add(resource_author)
     await db_session.flush()
 
-    # Import chapters
-    chapters_dir = os.path.join(course_path, "chapters")
-    if os.path.exists(chapters_dir):
-        # Get chapter order from JSON files
-        chapter_items = []
-        for chapter_uuid_dir in os.listdir(chapters_dir):
-            chapter_dir_path = os.path.join(chapters_dir, chapter_uuid_dir)
-            chapter_json_path = os.path.join(chapter_dir_path, "chapter.json")
-            if os.path.isdir(chapter_dir_path) and os.path.exists(chapter_json_path):
-                with open(chapter_json_path, 'r', encoding="utf-8") as f:
-                    chapter_data = json.load(f)
-                chapter_items.append((chapter_uuid_dir, chapter_data))
-
-        # Sort by order
-        chapter_items.sort(key=lambda x: x[1].get("order", 0))
-
-        for original_chapter_uuid, chapter_data in chapter_items:
-            await _import_chapter(
-                chapter_path=os.path.join(chapters_dir, original_chapter_uuid),
-                chapter_data=chapter_data,
-                new_course=new_course,
-                new_course_path=new_course_path,
-                organization=organization,
-                db_session=db_session,
-            )
-
     return new_course
 
 
@@ -717,9 +768,11 @@ async def _import_chapter(
     new_course_path: str,
     organization: Organization,
     db_session: AsyncSession,
+    imported: Optional[list[tuple[str, Activity]]] = None,
 ) -> Chapter:
     """
-    Import a chapter and its activities.
+    Import a chapter and its activities. ``imported`` receives them with their UUID in the package,
+    a lesson in two chapters twice.
     """
     new_chapter_uuid = f"chapter_{uuid4()}"
 
@@ -766,7 +819,7 @@ async def _import_chapter(
         activity_items.sort(key=lambda x: x[1].get("order", 0))
 
         for original_activity_uuid, activity_data in activity_items:
-            await _import_activity(
+            new_activity = await _import_activity(
                 activity_path=os.path.join(activities_dir, original_activity_uuid),
                 activity_data=activity_data,
                 new_course=new_course,
@@ -775,6 +828,8 @@ async def _import_chapter(
                 organization=organization,
                 db_session=db_session,
             )
+            if imported is not None:
+                imported.append((original_activity_uuid, new_activity))
 
     return new_chapter
 

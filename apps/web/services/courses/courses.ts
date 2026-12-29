@@ -108,7 +108,9 @@ export async function createNewCourse(
   const formData = new FormData()
   formData.append('name', course_body.name || '')
   formData.append('description', course_body.description || '')
-  formData.append('public', course_body.visibility)
+  // `public` means readable without signing in; that is never decided while creating.
+  formData.append('public', 'false')
+  formData.append('sichtbarkeit', course_body.sichtbarkeit)
   formData.append('learnings', course_body.learnings || '')
   formData.append('tags', course_body.tags || '')
   formData.append('about', course_body.description || '')

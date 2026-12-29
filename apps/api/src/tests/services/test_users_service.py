@@ -241,7 +241,9 @@ class TestDeleteUserById:
         ))
         await db.commit()
 
-        result = await delete_user_by_id(mock_request, db, admin_user, 20)
+        # Nobody else reaches into the org they administer, so they delete themselves.
+        themselves = PublicUser.model_validate(user_to_delete)
+        result = await delete_user_by_id(mock_request, db, themselves, 20)
         assert result == {"detail": "User deleted successfully"}
 
         # The sole-admin org is gone...
@@ -293,7 +295,9 @@ class TestDeleteUserById:
         ))
         await db.commit()
 
-        result = await delete_user_by_id(mock_request, db, admin_user, 30)
+        # Nobody else reaches into the org they administer, so they delete themselves.
+        themselves = PublicUser.model_validate(user_to_delete)
+        result = await delete_user_by_id(mock_request, db, themselves, 30)
         assert result == {"detail": "User deleted successfully"}
 
         assert (await db.exec(select(User).where(User.id == 30))).first() is None

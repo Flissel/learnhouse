@@ -17,6 +17,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
 import { getAPIUrl, getDeploymentMode } from '@services/config/config'
 import { usePlan } from '@components/Hooks/usePlan'
+import { isOrgAdminFromSession } from '@components/Hooks/useAdminStatus'
 import {
   Tooltip,
   TooltipContent,
@@ -47,6 +48,7 @@ const OrgEditOther: React.FC = () => {
   const org = useOrg() as any
   const queryClient = useQueryClient()
   const plan = usePlan()
+  const mayChangeScripts = isOrgAdminFromSession(session, org?.id)
   const isFree = plan === 'free'
   const isEE = getDeploymentMode() === 'ee'
   const [selectedView, setSelectedView] = React.useState<'list' | 'edit'>('list')
@@ -206,7 +208,7 @@ const OrgEditOther: React.FC = () => {
                 {t('dashboard.organization.scripts.subtitle')}
               </h2>
             </div>
-            {selectedView === 'list' && (
+            {mayChangeScripts && selectedView === 'list' && (
               <Button
                 onClick={() => {
                   setCurrentScript(null)
@@ -223,7 +225,9 @@ const OrgEditOther: React.FC = () => {
       </div>
 
       <div className="p-4 pt-1">
-        {selectedView === 'list' ? (
+        {!mayChangeScripts ? (
+          <p className="px-1 pb-2 text-sm text-gray-600">Skripte kann nur ein Admin ändern.</p>
+        ) : selectedView === 'list' ? (
           <div className="space-y-4">
             {(!scripts || scripts.length === 0) ? (
               <div className="text-center py-8 px-4 text-gray-500 bg-gray-50/50 rounded-lg border border-dashed border-gray-200">

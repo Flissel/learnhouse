@@ -1,9 +1,9 @@
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from src.db.courses.courses import Course
-from src.db.courses.chapters import Chapter
-from src.db.courses.activities import ActivityCreate, Activity, ActivityRead, ActivityUpdate
+from src.db.courses.courses import Course, CourseRead
+from src.db.courses.chapters import Chapter, LockType
+from src.db.courses.activities import ActivityCreate, Activity, ActivityLockType, ActivityRead, ActivityUpdate
 from src.db.courses.chapter_activities import ChapterActivity
 from src.db.organizations import Organization, OrganizationRead
 from src.db.organization_config import OrganizationConfig
@@ -17,7 +17,7 @@ from datetime import datetime
 import asyncio
 import logging
 
-from src.core.ee_hooks import check_ee_activity_paid_access
+from src.core.ee_hooks import check_ee_activity_paid_access, has_ee_activity_paid_access
 from src.security.rbac import check_resource_access, AccessAction
 from src.services.courses.activities.versioning import create_activity_version
 from src.services.courses.locks import (
@@ -138,6 +138,7 @@ async def get_activity(
 
     # RBAC check
     await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    await _deny_draft(request, activity, course, current_user, db_session)
 
     # Paid access check (via EE hook with fallback to True if EE not available)
     has_paid_access = await check_ee_activity_paid_access(
@@ -208,6 +209,7 @@ async def get_editor_bootstrap(
     await check_resource_access(
         request, db_session, current_user, course.course_uuid, AccessAction.READ
     )
+    await _deny_draft(request, activity, course, current_user, db_session)
 
     has_paid_access = await check_ee_activity_paid_access(
         request=request,
@@ -262,28 +264,47 @@ async def _apply_activity_lock(
 ) -> None:
     """Enforce chapter/activity lock_type on a single-activity read.
 
+    If the activity is locked for the reader, we scrub content/details and set
+    ``is_locked=True`` so the client renders a gate instead of an empty page.
+    """
+    if await _is_activity_locked(
+        activity, course, current_user, db_session, parent_chapter=parent_chapter
+    ):
+        _scrub_locked(activity_read)
+
+
+def _scrub_locked(activity_read: ActivityRead) -> None:
+    activity_read.content = {}
+    activity_read.details = None
+    activity_read.is_locked = True
+
+
+async def _is_activity_locked(
+    activity: Activity,
+    course: Course,
+    current_user,
+    db_session: AsyncSession,
+    *,
+    parent_chapter: Chapter | None = None,
+) -> bool:
+    """Is the activity, or its parent chapter, locked for this reader?
+
     Admins/maintainers bypass. A usergroup attached at the course level also
     unlocks every restricted chapter/activity inside that course (same
-    inheritance rule as the TOC read). For everyone else, if either the
-    activity or its parent chapter is locked, we scrub content/details and set
-    ``is_locked=True`` so the client renders a gate instead of an empty page.
+    inheritance rule as the TOC read).
     """
     is_anon = isinstance(current_user, AnonymousUser)
     acting_user_id = resolve_acting_user_id(current_user)
     admin = False if is_anon else await is_org_admin(acting_user_id, course.org_id, db_session)
     if admin:
-        return
+        return False
 
     # Caller may have already fetched the parent chapter (e.g. via the editor
     # bootstrap join); only run the extra query when it wasn't supplied.
     if parent_chapter is not None:
         parent_chapter_row = parent_chapter
     else:
-        parent_chapter_row = (await db_session.execute(
-            select(Chapter)
-            .join(ChapterActivity, ChapterActivity.chapter_id == Chapter.id)  # type: ignore
-            .where(ChapterActivity.activity_id == activity.id)
-        )).scalars().first()
+        parent_chapter_row = await parent_chapter_of(activity, db_session)
 
     check_uuids: list[str] = [course.course_uuid]
     if (activity.lock_type or "public") == "restricted":
@@ -299,7 +320,7 @@ async def _apply_activity_lock(
 
     # Course-level usergroup membership unlocks everything below it.
     if course.course_uuid in accessible:
-        return
+        return False
 
     chapter_locked = False
     if parent_chapter_row:
@@ -313,7 +334,7 @@ async def _apply_activity_lock(
             is_admin=admin,
         )
 
-    activity_locked = chapter_locked or await is_locked_for_user(
+    return chapter_locked or await is_locked_for_user(
         activity.lock_type,
         activity.activity_uuid,
         course.org_id,
@@ -323,10 +344,168 @@ async def _apply_activity_lock(
         is_admin=admin,
     )
 
-    if activity_locked:
-        activity_read.content = {}
-        activity_read.details = None
-        activity_read.is_locked = True
+
+async def parent_chapter_of(activity: Activity | ActivityRead, db_session: AsyncSession) -> Chapter | None:
+    return (await db_session.execute(
+        select(Chapter)
+        .join(ChapterActivity, ChapterActivity.chapter_id == Chapter.id)  # type: ignore
+        .where(ChapterActivity.activity_id == activity.id)
+    )).scalars().first()
+
+
+async def _is_activity_unpaid(request: Request, activity: Activity, current_user, db_session: AsyncSession) -> bool:
+    return has_ee_activity_paid_access() and not await check_ee_activity_paid_access(
+        request=request, activity_id=activity.id, user=current_user, db_session=db_session
+    )
+
+
+async def is_activity_withheld(
+    request: Request,
+    activity: Activity,
+    course: Course,
+    current_user,
+    db_session: AsyncSession,
+    *,
+    parent_chapter: Chapter | None = None,
+) -> bool:
+    """The lock and the payment check of ``get_activity`` for the other ways to an activity's content.
+
+    Whoever may update the course is let through: authors manage locked
+    activities there, even without belonging to the group they are locked for.
+    """
+    if not (
+        await _is_activity_locked(activity, course, current_user, db_session, parent_chapter=parent_chapter)
+        or await _is_activity_unpaid(request, activity, current_user, db_session)
+    ):
+        return False
+    decision = await check_resource_access(
+        request, db_session, current_user, course.course_uuid, AccessAction.UPDATE, raise_on_deny=False
+    )
+    return not decision.allowed
+
+
+async def _is_draft_withheld(
+    request: Request,
+    activity: Activity | ActivityRead,
+    course: Course | CourseRead,
+    current_user,
+    db_session: AsyncSession,
+) -> bool:
+    """Is the activity unpublished and the reader not one who may update its course?"""
+    if activity.published:
+        return False
+    decision = await check_resource_access(
+        request, db_session, current_user, course.course_uuid, AccessAction.UPDATE, raise_on_deny=False
+    )
+    return not decision.allowed
+
+
+async def _deny_draft(request: Request, activity: Activity, course: Course, current_user, db_session: AsyncSession):
+    """404 for a draft, as if it did not exist yet; a lock is shown to the reader instead."""
+    if await _is_draft_withheld(request, activity, course, current_user, db_session):
+        raise HTTPException(status_code=404, detail="Activity not found")
+
+
+async def ist_lektion_vorenthalten(
+    request: Request,
+    activity: Activity | ActivityRead,
+    course: Course | CourseRead,
+    current_user,
+    db_session: AsyncSession,
+    *,
+    parent_chapter: Chapter | None = None,
+) -> bool:
+    """Is the lesson withheld from this reader, or a draft of a course they may not update?"""
+    return (
+        await is_activity_withheld(
+            request, activity, course, current_user, db_session, parent_chapter=parent_chapter
+        )
+        or await _is_draft_withheld(request, activity, course, current_user, db_session)
+    )
+
+
+async def verlange_lektion(
+    request: Request,
+    activity: Activity | ActivityRead,
+    course: Course | CourseRead,
+    current_user,
+    db_session: AsyncSession,
+    *,
+    parent_chapter: Chapter | None = None,
+) -> None:
+    """403 where ``ist_lektion_vorenthalten``. Only a lock is called one."""
+    if not await ist_lektion_vorenthalten(
+        request, activity, course, current_user, db_session, parent_chapter=parent_chapter
+    ):
+        return
+    locked = await _is_activity_locked(
+        activity, course, current_user, db_session, parent_chapter=parent_chapter
+    )
+    raise HTTPException(
+        status_code=403, detail="This lesson is locked" if locked else "This lesson is not available"
+    )
+
+
+async def withheld_activity_ids(
+    request: Request,
+    course: Course,
+    current_user,
+    db_session: AsyncSession,
+) -> set[int]:
+    """The activities of a course that ``is_activity_withheld`` keeps from this reader."""
+    statement = select(Activity).where(Activity.course_id == course.id)
+    if not has_ee_activity_paid_access():  # then only a lock can withhold one
+        in_locked_chapter = (
+            select(ChapterActivity.activity_id)
+            .join(Chapter, Chapter.id == ChapterActivity.chapter_id)  # type: ignore
+            .where(Chapter.lock_type != LockType.PUBLIC)
+        )
+        statement = statement.where(
+            or_(Activity.lock_type != ActivityLockType.PUBLIC, Activity.id.in_(in_locked_chapter))  # type: ignore
+        )
+    candidates = (await db_session.execute(statement)).scalars().all()
+    return {
+        activity.id for activity in candidates
+        if await is_activity_withheld(request, activity, course, current_user, db_session)
+    }
+
+
+async def readable_and_withheld_activity_ids(
+    request: Request,
+    course: Course,
+    current_user,
+    db_session: AsyncSession,
+) -> tuple[set[int], set[int]]:
+    """``readable_activity_ids`` and ``withheld_activity_ids`` of a course."""
+    withheld = await withheld_activity_ids(request, course, current_user, db_session)
+
+    async def may(action: AccessAction) -> bool:
+        return (await check_resource_access(
+            request, db_session, current_user, course.course_uuid, action, raise_on_deny=False
+        )).allowed
+
+    if not await may(AccessAction.READ):
+        return set(), withheld
+    statement = select(Activity.id).where(Activity.course_id == course.id)
+    if not await may(AccessAction.UPDATE):
+        statement = statement.where(Activity.published == True)  # noqa: E712
+    activity_ids = set((await db_session.execute(statement)).scalars().all())
+    return activity_ids - withheld, withheld
+
+
+async def readable_activity_ids(
+    request: Request,
+    course: Course,
+    current_user,
+    db_session: AsyncSession,
+) -> set[int]:
+    """The activities of a course whose content may be handed to this reader, e.g. as search results.
+
+    None without READ on the course. Drafts only for those who may update it.
+    """
+    readable, _ = await readable_and_withheld_activity_ids(request, course, current_user, db_session)
+    return readable
+
 
 async def get_activityby_id(
     request: Request,
@@ -352,8 +531,12 @@ async def get_activityby_id(
 
     # RBAC check
     await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    await _deny_draft(request, activity, course, current_user, db_session)
 
-    return ActivityRead.model_validate(activity)
+    activity_read = ActivityRead.model_validate(activity)
+    if await is_activity_withheld(request, activity, course, current_user, db_session):
+        _scrub_locked(activity_read)
+    return activity_read
 
 
 async def update_activity(
@@ -543,4 +726,12 @@ async def get_activities(
     _, chapter, course = results[0]
     await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
 
-    return [ActivityRead.model_validate(activity) for activity, _, _ in results]
+    activities = []
+    for activity, _, _ in results:
+        activity_read = ActivityRead.model_validate(activity)
+        if await is_activity_withheld(
+            request, activity, course, current_user, db_session, parent_chapter=chapter
+        ):
+            _scrub_locked(activity_read)
+        activities.append(activity_read)
+    return activities

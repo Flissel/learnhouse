@@ -1,6 +1,8 @@
+from collections.abc import Sequence
 from typing import List
 from uuid import uuid4
 import logging
+from sqlalchemy import ColumnElement, false, true
 from sqlmodel import select, or_, and_, func
 from sqlmodel.ext.asyncio.session import AsyncSession
 from src.db.usergroup_resources import UserGroupResource
@@ -14,7 +16,7 @@ from src.security.features_utils.usage import (
     increase_feature_usage,
 )
 from src.db.resource_authors import ResourceAuthor, ResourceAuthorshipEnum, ResourceAuthorshipStatusEnum
-from src.db.users import PublicUser, AnonymousUser, User, UserRead, APITokenUser
+from src.db.users import PublicUser, AnonymousUser, User, UserRead, UserReadAuthor, APITokenUser
 from src.db.courses.courses import (
     Course,
     CourseCreate,
@@ -25,25 +27,159 @@ from src.db.courses.courses import (
     ThumbnailType,
 )
 from src.security.auth import resolve_acting_user_id
-from src.security.org_auth import require_org_membership
+from src.security.org_auth import (
+    is_org_member,
+    require_create_permission_in_org,
+    require_org_membership,
+    require_org_role_permission,
+)
 from src.security.rbac.rbac import (
     authorization_verify_if_user_is_anon,
     authorization_verify_based_on_org_admin_status,
 )
 from src.security.rbac import (
+    AUTHOR_AUTHORSHIPS,
     AccessAction,
     AccessContext,
+    api_token_has_right,
     check_resource_access,
+    forget_access_answers,
+    preload_course_access,
 )
 from src.security.rbac.constants import ADMIN_OR_MAINTAINER_ROLE_IDS
 from src.security.superadmin import is_user_superadmin
 from src.services.courses.thumbnails import upload_thumbnail
+from src.services.learning.anlegen import anlegen_sperren
+from src.services.learning.kursleitung import leitet
+from src.services.learning.sichtbarkeit import (
+    SICHT_ALLE,
+    Sicht,
+    erste_sicht,
+    fuer_alle_lesbare,
+    sicht_setzen,
+    sicht_sperren,
+    sicht_von,
+    sichten_von,
+)
 from src.services.search.normalization import LIKE_ESCAPE_CHAR, build_like_pattern
 from src.services.webhooks.dispatch import dispatch_webhooks
 from fastapi import HTTPException, Request, UploadFile, status
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
+
+
+def _author_user(user: User, name_only: bool) -> UserRead | UserReadAuthor:
+    """The author as part of a course; ``name_only`` leaves out email and other account data."""
+    return (UserReadAuthor if name_only else UserRead).model_validate(user)
+
+
+def _sees_public_only(current_user: PublicUser | AnonymousUser | APITokenUser) -> bool:
+    """Anonymous readers, and API tokens without the right to read courses, whoever created them."""
+    if isinstance(current_user, APITokenUser):
+        return not api_token_has_right(current_user, "courses", "read")
+    return isinstance(current_user, AnonymousUser)
+
+
+async def _listed_courses(
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    org_id: int,
+    db_session: AsyncSession,
+) -> ColumnElement[bool]:
+    """
+    Which of an organization's courses its lists, count and search show a reader
+    without a view of all of them. Nothing the course page would refuse:
+
+    1. Published AND public courses
+    2. Published courses not in any UserGroup, for members of the organization
+    3. Published courses in UserGroups where the user is a member
+    4. Courses (including unpublished) where the user is an author as the course page
+       understands it: ACTIVE, no REPORTER, and of several entries the oldest counts
+    5. Published courses open to all ("alle"), whatever UserGroups are linked
+
+    Only the first for whoever sees public courses only. Superadmins and the
+    organization's own API tokens count as members.
+    """
+    if _sees_public_only(current_user):
+        return and_(Course.published == True, Course.public == True)
+    user_id = resolve_acting_user_id(current_user)
+    in_any_group = (
+        select(UserGroupResource.id)
+        .where(UserGroupResource.resource_uuid == Course.course_uuid)
+        .exists()
+    )
+    in_own_group = (
+        select(UserGroupUser.id)
+        .join(UserGroupResource, UserGroupResource.usergroup_id == UserGroupUser.usergroup_id)  # type: ignore
+        .where(UserGroupResource.resource_uuid == Course.course_uuid, UserGroupUser.user_id == user_id)
+        .exists()
+    )
+    oldest_entry = (
+        select(func.min(ResourceAuthor.id))
+        .where(ResourceAuthor.resource_uuid == Course.course_uuid, ResourceAuthor.user_id == user_id)
+        .correlate(Course)
+        .scalar_subquery()
+    )
+    is_author = (
+        select(ResourceAuthor.id)
+        .where(
+            ResourceAuthor.id == oldest_entry,
+            ResourceAuthor.authorship.in_(AUTHOR_AUTHORSHIPS),  # type: ignore
+            ResourceAuthor.authorship_status == ResourceAuthorshipStatusEnum.ACTIVE,
+        )
+        .exists()
+    )
+    open_to_all = await fuer_alle_lesbare(db_session, user_id, Course.org_id == org_id)
+    published = [Course.public == True, in_own_group, Course.course_uuid.in_(open_to_all)]  # type: ignore
+    if (
+        isinstance(current_user, APITokenUser) and current_user.org_id == org_id
+    ) or await is_org_member(user_id, org_id, db_session):
+        published.append(~in_any_group)
+    return or_(and_(Course.published == True, or_(*published)), is_author)
+
+
+async def _counted_or_searched_courses(
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    org_slug: str,
+    db_session: AsyncSession,
+) -> ColumnElement[bool]:
+    """``_listed_courses`` for count and search, which show superadmins all courses."""
+    if not _sees_public_only(current_user) and await is_user_superadmin(
+        resolve_acting_user_id(current_user), db_session
+    ):
+        return true()
+    org_id = (await db_session.execute(select(Organization.id).where(Organization.slug == org_slug))).scalars().first()
+    if org_id is None:
+        return false()
+    return await _listed_courses(current_user, org_id, db_session)
+
+
+async def _courses_with_authors_by_name_only(
+    request: Request,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    courses: Sequence[Course],
+    db_session: AsyncSession,
+) -> set[str]:
+    """The listed courses open to all ("alle") that this reader has no other way into."""
+    # Unpublished courses are never open to all: whoever sees one listed has another way in.
+    private = [course.id for course in courses if course.id and course.published and not course.public]
+    sichten = await sichten_von(db_session, private)
+    open_to_all = [course for course in courses if sichten.get(course.id) == SICHT_ALLE]
+    await preload_course_access(request, db_session, current_user, open_to_all)
+    name_only = set()
+    for course in open_to_all:
+        course_uuid = course.course_uuid
+        try:
+            decision = await check_resource_access(
+                request, db_session, current_user, course_uuid, AccessAction.READ, raise_on_deny=False
+            )
+            full = decision.allowed and not decision.via_open_to_all
+        except HTTPException:
+            # The provider's sign-in rules. A list does not enforce them, so it must not fail on them.
+            full = False
+        if not full:
+            name_only.add(course_uuid)
+    return name_only
 
 
 async def get_course(
@@ -63,7 +199,7 @@ async def get_course(
 
     # DASHBOARD context lets authors/admins/usergroup members access unpublished
     # courses; regular users still fall back to public view rules.
-    await check_resource_access(
+    decision = await check_resource_access(
         request,
         db_session,
         current_user,
@@ -86,7 +222,7 @@ async def get_course(
     # Convert to AuthorWithRole objects
     authors = [
         AuthorWithRole(
-            user=UserRead.model_validate(user),
+            user=_author_user(user, decision.via_open_to_all is True),
             authorship=resource_author.authorship,
             authorship_status=resource_author.authorship_status,
             creation_date=resource_author.creation_date,
@@ -116,7 +252,7 @@ async def get_course_by_id(
         )
 
     # RBAC check
-    await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
+    decision = await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.READ)
 
     # Get course authors with their roles
     authors_statement = (
@@ -132,7 +268,7 @@ async def get_course_by_id(
     # Convert to AuthorWithRole objects
     authors = [
         AuthorWithRole(
-            user=UserRead.model_validate(user),
+            user=_author_user(user, decision.via_open_to_all is True),
             authorship=resource_author.authorship,
             authorship_status=resource_author.authorship_status,
             creation_date=resource_author.creation_date,
@@ -181,7 +317,7 @@ async def get_course_meta(
 
     # DASHBOARD context lets authors/admins/usergroup members access unpublished
     # courses; regular users still fall back to public view rules.
-    await check_resource_access(
+    decision = await check_resource_access(
         request,
         db_session,
         current_user,
@@ -223,7 +359,7 @@ async def get_course_meta(
     # Convert to AuthorWithRole objects
     authors = [
         AuthorWithRole(
-            user=UserRead.model_validate(user),
+            user=_author_user(user, decision.via_open_to_all is True),
             authorship=resource_author.authorship,
             authorship_status=resource_author.authorship_status,
             creation_date=resource_author.creation_date,
@@ -236,6 +372,10 @@ async def get_course_meta(
     course_read = FullCourseRead(
         **course.model_dump(),
         org_uuid=org.org_uuid,
+        org_name=org.name,
+        org_slug=org.slug,
+        # Not in the cached anonymous view: changing the visibility does not clear it.
+        sichtbarkeit=None if is_anonymous or course.id is None else await sicht_von(db_session, course.id),
         authors=authors,
         chapters=chapters
     )
@@ -283,7 +423,7 @@ async def get_courses_orgslug(
 
     # Check if user can view unpublished courses (must be admin/editor in org)
     can_view_unpublished = False
-    if include_unpublished and not isinstance(current_user, AnonymousUser):
+    if include_unpublished and not _sees_public_only(current_user):
         # Superadmins can always view unpublished courses
         if await is_user_superadmin(acting_user_id, db_session):
             can_view_unpublished = True
@@ -302,55 +442,17 @@ async def get_courses_orgslug(
                     break
 
     # Base query
-    needs_distinct = False
     query = (
         select(Course)
         .join(Organization)
         .where(Organization.slug == org_slug)
     )
 
-    if isinstance(current_user, AnonymousUser):
-        # For anonymous users, only show public AND published courses
-        query = query.where(Course.public == True, Course.published == True)
-    else:
-        # For authenticated users with admin access viewing dashboard, show all courses
-        if can_view_unpublished:
-            # Admins see all courses in the organization (no additional filter)
-            pass
-        else:
-            # For regular users, show:
-            # 1. Published AND public courses
-            # 2. Published courses not in any UserGroup
-            # 3. Courses (including unpublished) in UserGroups where the user is a member
-            # 4. Courses (including unpublished) where the user is a resource author
-            #
-            # This allows UserGroup members and course authors to see unpublished courses
-            # they have access to, while other users only see published courses.
-            needs_distinct = True
-            query = (
-                query
-                .outerjoin(UserGroupResource, UserGroupResource.resource_uuid == Course.course_uuid)  # type: ignore
-                .outerjoin(UserGroupUser, and_(
-                    UserGroupUser.usergroup_id == UserGroupResource.usergroup_id,
-                    UserGroupUser.user_id == acting_user_id
-                ))
-                .outerjoin(ResourceAuthor, and_(
-                    ResourceAuthor.resource_uuid == Course.course_uuid,
-                    ResourceAuthor.user_id == acting_user_id,
-                    ResourceAuthor.authorship_status == ResourceAuthorshipStatusEnum.ACTIVE
-                ))  # type: ignore
-                .where(or_(
-                    and_(Course.published == True, Course.public == True),  # Published public courses
-                    and_(Course.published == True, UserGroupResource.resource_uuid.is_(None)),  # Published courses not in any UserGroup
-                    UserGroupUser.user_id == acting_user_id,  # Courses in UserGroups where user is a member (including unpublished)
-                    ResourceAuthor.user_id.isnot(None)  # Courses where user is an ACTIVE resource author
-                ))
-            )
+    if not can_view_unpublished:  # whoever can sees all courses of the organization
+        query = query.where(await _listed_courses(current_user, org.id, db_session))
 
-    # Apply ordering and pagination — only use DISTINCT when outerjoins may produce duplicates
+    # Apply ordering and pagination
     query = query.order_by(Course.creation_date.desc()).offset(offset).limit(limit)
-    if needs_distinct:
-        query = query.distinct()
 
     courses = (await db_session.execute(query)).scalars().all()
 
@@ -372,6 +474,8 @@ async def get_courses_orgslug(
     
     author_results = (await db_session.execute(authors_query)).all()
     
+    name_only = await _courses_with_authors_by_name_only(request, current_user, courses, db_session)
+
     # Create a dictionary mapping course_uuid to list of authors
     course_authors = {}
     for resource_author, user in author_results:
@@ -379,7 +483,7 @@ async def get_courses_orgslug(
             course_authors[resource_author.resource_uuid] = []
         course_authors[resource_author.resource_uuid].append(
             AuthorWithRole(
-                user=UserRead.model_validate(user),
+                user=_author_user(user, resource_author.resource_uuid in name_only),
                 authorship=resource_author.authorship,
                 authorship_status=resource_author.authorship_status,
                 creation_date=resource_author.creation_date,
@@ -417,47 +521,12 @@ async def get_courses_count_orgslug(
     """
     Get total count of courses for an organization (respecting visibility rules)
     """
-    acting_user_id = resolve_acting_user_id(current_user)
-
-    # Base query
     query = (
-        select(func.count(Course.id.distinct()))
+        select(func.count(Course.id))
         .join(Organization)
         .where(Organization.slug == org_slug)
+        .where(await _counted_or_searched_courses(current_user, org_slug, db_session))
     )
-
-    if isinstance(current_user, AnonymousUser):
-        # For anonymous users, only count public AND published courses
-        query = query.where(Course.public == True, Course.published == True)
-    elif not isinstance(current_user, AnonymousUser) and await is_user_superadmin(acting_user_id, db_session):
-        # Superadmins see all courses (no additional filter)
-        pass
-    else:
-        # For authenticated users, count:
-        # 1. Published AND public courses
-        # 2. Published courses not in any UserGroup
-        # 3. Courses (including unpublished) in UserGroups where the user is a member
-        # 4. Courses (including unpublished) where the user is a resource author
-        query = (
-            query
-            .outerjoin(UserGroupResource, UserGroupResource.resource_uuid == Course.course_uuid)  # type: ignore
-            .outerjoin(UserGroupUser, and_(
-                UserGroupUser.usergroup_id == UserGroupResource.usergroup_id,
-                UserGroupUser.user_id == acting_user_id
-            ))
-            .outerjoin(ResourceAuthor, and_(
-                ResourceAuthor.resource_uuid == Course.course_uuid,
-                ResourceAuthor.user_id == acting_user_id,
-                ResourceAuthor.authorship_status == ResourceAuthorshipStatusEnum.ACTIVE
-            ))  # type: ignore
-            .where(or_(
-                and_(Course.published == True, Course.public == True),  # Published public courses
-                and_(Course.published == True, UserGroupResource.resource_uuid.is_(None)),  # Published courses not in any UserGroup
-                UserGroupUser.user_id == acting_user_id,  # Courses in UserGroups where user is a member (including unpublished)
-                ResourceAuthor.user_id.isnot(None)  # Courses where user is an ACTIVE resource author
-            ))
-        )
-
     count = (await db_session.execute(query)).scalar_one()
     return count
 
@@ -483,7 +552,6 @@ async def search_courses(
 
     pattern = build_like_pattern(search_query)
 
-    needs_distinct = False
     query = (
         select(Course)
         .join(Organization)
@@ -497,47 +565,11 @@ async def search_courses(
                 Course.tags.ilike(pattern, escape=LIKE_ESCAPE_CHAR),  # type: ignore[attr-defined]
             )
         )
+        .where(await _counted_or_searched_courses(current_user, org_slug, db_session))
     )
 
-    search_acting_user_id = resolve_acting_user_id(current_user)
-
-    if isinstance(current_user, AnonymousUser):
-        # For anonymous users, only show public AND published courses
-        query = query.where(Course.public == True, Course.published == True)
-    elif await is_user_superadmin(search_acting_user_id, db_session):
-        # Superadmins see all courses (no additional filter)
-        pass
-    else:
-        # For authenticated users, show:
-        # 1. Published AND public courses
-        # 2. Published courses not in any UserGroup
-        # 3. Courses (including unpublished) in UserGroups where the user is a member
-        # 4. Courses (including unpublished) where the user is a resource author
-        needs_distinct = True
-        query = (
-            query
-            .outerjoin(UserGroupResource, UserGroupResource.resource_uuid == Course.course_uuid)  # type: ignore
-            .outerjoin(UserGroupUser, and_(
-                UserGroupUser.usergroup_id == UserGroupResource.usergroup_id,
-                UserGroupUser.user_id == search_acting_user_id
-            ))
-            .outerjoin(ResourceAuthor, and_(
-                ResourceAuthor.resource_uuid == Course.course_uuid,
-                ResourceAuthor.user_id == search_acting_user_id,
-                ResourceAuthor.authorship_status == ResourceAuthorshipStatusEnum.ACTIVE
-            ))  # type: ignore
-            .where(or_(
-                and_(Course.published == True, Course.public == True),  # Published public courses
-                and_(Course.published == True, UserGroupResource.resource_uuid.is_(None)),  # Published courses not in any UserGroup
-                UserGroupUser.user_id == search_acting_user_id,  # Courses in UserGroups where user is a member (including unpublished)
-                ResourceAuthor.user_id.isnot(None)  # Courses where user is an ACTIVE resource author
-            ))
-        )
-
-    # Apply ordering and pagination — only use DISTINCT when outerjoins may produce duplicates
+    # Apply ordering and pagination
     query = query.order_by(Course.creation_date.desc()).offset(offset).limit(limit)
-    if needs_distinct:
-        query = query.distinct()
 
     courses = (await db_session.execute(query)).scalars().all()
 
@@ -554,12 +586,14 @@ async def search_courses(
     )
     author_results = (await db_session.execute(authors_query)).all()
 
+    name_only = await _courses_with_authors_by_name_only(request, current_user, courses, db_session)
+
     # Group authors by course_uuid
     course_authors: dict[str, list[AuthorWithRole]] = {}
     for resource_author, user in author_results:
         course_authors.setdefault(resource_author.resource_uuid, []).append(
             AuthorWithRole(
-                user=UserRead.model_validate(user),
+                user=_author_user(user, resource_author.resource_uuid in name_only),
                 authorship=resource_author.authorship,
                 authorship_status=resource_author.authorship_status,
                 creation_date=resource_author.creation_date,
@@ -587,9 +621,12 @@ async def create_course(
     db_session: AsyncSession,
     thumbnail_file: UploadFile | None = None,
     thumbnail_type: ThumbnailType = ThumbnailType.IMAGE,
+    sichtbarkeit: Sicht = SICHT_ALLE,
 ):
     """
     Create a new course
+
+    ``sichtbarkeit`` says who may read it once it is published; see services/learning/sichtbarkeit.py.
 
     SECURITY NOTES:
     - Requires proper permissions to create courses in the organization
@@ -600,13 +637,14 @@ async def create_course(
     course = Course.model_validate(course_object)
 
     # SECURITY: Check if user has permission to create courses in this organization
-    # Since this is a new course, we need to check organization-level permissions
-    # For now, we'll use the existing RBAC check but with proper organization context
+    # Since this is a new course, we need to check organization-level permissions:
+    # "course_x" names no organization, so the right is pinned to org_id below
     await check_resource_access(request, db_session, current_user, "course_x", AccessAction.CREATE)
 
     await require_org_membership(
         resolve_acting_user_id(current_user), org_id, db_session
     )
+    await require_create_permission_in_org(current_user, org_id, db_session, "courses")
 
     # Usage check
     await check_limits_with_usage("courses", org_id, db_session)
@@ -654,13 +692,16 @@ async def create_course(
         update_date=str(datetime.now()),
     )
 
-    # Insert course and author atomically in a single transaction
+    # Insert course, author and visibility atomically in a single transaction
     try:
+        await anlegen_sperren(db_session, current_user, org_id)
         db_session.add(course)
         await db_session.flush()  # Get the ID without committing
         await db_session.refresh(course)
         db_session.add(resource_author)
-        await db_session.commit()  # Single commit for both
+        sicht = await erste_sicht(db_session, course.org_id, sichtbarkeit)
+        await sicht_setzen(db_session, course.id, sicht, author_user_id)
+        await db_session.commit()  # Single commit for all
         await db_session.refresh(resource_author)
     except Exception:
         await db_session.rollback()
@@ -836,7 +877,7 @@ async def update_course(
         statement = select(ResourceAuthor).where(
             ResourceAuthor.resource_uuid == course_uuid,
             ResourceAuthor.user_id == acting_user_id
-        )
+        ).order_by(ResourceAuthor.id)
         resource_author = (await db_session.execute(statement)).scalars().first()
 
         is_course_owner = False
@@ -1128,25 +1169,17 @@ async def clone_course(
     - Chapters with their ordering
     - Activities with their files (videos, documents, PDFs)
     - Dynamic activity blocks with their files (images, videos, PDFs)
+    - The databases of code playground blocks
 
     The cloned course will:
     - Have a new course_uuid
     - Have "(Copy)" appended to the name
     - Be set to private (public=False) by default
     - Have the current user as the creator
+    - Keep the original's visibility ("alle"/"bestimmte") and its user groups
+    - Keep the lock_type of chapters and activities
     """
-    import os
-    from src.services.courses.transfer.storage_utils import (
-        is_s3_enabled,
-        file_exists,
-        list_directory,
-    )
-    from collections import defaultdict
-    from src.db.courses.chapters import Chapter
-    from src.db.courses.activities import Activity
-    from src.db.courses.blocks import Block
-    from src.db.courses.course_chapters import CourseChapter
-    from src.db.courses.chapter_activities import ChapterActivity
+    from src.services.courses.transfer.storage_utils import delete_storage_directory
 
     # Get the original course
     statement = select(Course).where(Course.course_uuid == course_uuid)
@@ -1158,21 +1191,20 @@ async def clone_course(
             detail="Course not found",
         )
 
-    # RBAC check - user needs read access to clone
-    await check_resource_access(request, db_session, current_user, original_course.course_uuid, AccessAction.READ)
+    # RBAC check - the copy holds everything, unpublished and locked lessons included (as in the export)
+    await check_resource_access(request, db_session, current_user, original_course.course_uuid, AccessAction.UPDATE)
 
     # Also check if user can create courses
     await check_resource_access(request, db_session, current_user, "course_x", AccessAction.CREATE)
 
-    # SECURITY: The clone is written into the ORIGINAL course's org. READ access
-    # to that course can come from it simply being public, and the "course_x"
-    # create check is not bound to a concrete org. Without an explicit membership
-    # check, a user from org A who can merely view a public course in org B could
-    # clone it (with all its content + files) into org B and make themselves its
-    # creator. Require membership in the target org, consistent with create_course.
+    # SECURITY: The clone is written into the ORIGINAL course's org, and the
+    # "course_x" create check is not bound to a concrete org. An author of the
+    # original need not be a member there (any more), so require membership and
+    # the create right in the target org, consistent with create_course.
     await require_org_membership(
         resolve_acting_user_id(current_user), original_course.org_id, db_session
     )
+    await require_create_permission_in_org(current_user, original_course.org_id, db_session, "courses")
 
     # Usage check for creating new course
     await check_limits_with_usage("courses", original_course.org_id, db_session)
@@ -1189,6 +1221,81 @@ async def clone_course(
 
     # Create new course UUID
     new_course_uuid = str(f"course_{uuid4()}")
+
+    content_base = "content/orgs"
+    original_course_path = f"{content_base}/{org.org_uuid}/courses/{original_course.course_uuid}"
+    new_course_path = f"{content_base}/{org.org_uuid}/courses/{new_course_uuid}"
+
+    try:
+        new_course = await _copy_course(
+            request, original_course, original_course_path, new_course_uuid, new_course_path, current_user, db_session
+        )
+    except Exception:
+        await db_session.rollback()
+        # Only the files of the copy: its uuid was made above and nothing else uses it
+        delete_storage_directory(new_course_path)
+        raise
+
+    # Single commit for all chapters, activities, blocks, and links. Not above: once the
+    # database has the copy, an error must not take its files.
+    await db_session.commit()
+
+    # Increase feature usage for the new course
+    await increase_feature_usage("courses", new_course.org_id, db_session)
+
+    # Get course authors with their roles
+    authors_statement = (
+        select(ResourceAuthor, User)
+        .join(User, ResourceAuthor.user_id == User.id)
+        .where(ResourceAuthor.resource_uuid == new_course.course_uuid)
+        .order_by(ResourceAuthor.id.asc())
+    )
+    author_results = (await db_session.execute(authors_statement)).all()
+
+    # Convert to AuthorWithRole objects
+    authors = [
+        AuthorWithRole(
+            user=UserRead.model_validate(user),
+            authorship=resource_author.authorship,
+            authorship_status=resource_author.authorship_status,
+            creation_date=resource_author.creation_date,
+            update_date=resource_author.update_date
+        )
+        for resource_author, user in author_results
+    ]
+
+    course_read = CourseRead(**new_course.model_dump(), authors=authors)
+
+    return CourseRead.model_validate(course_read)
+
+
+async def _copy_course(
+    request: Request,
+    original_course: Course,
+    original_course_path: str,
+    new_course_uuid: str,
+    new_course_path: str,
+    current_user: PublicUser | AnonymousUser | APITokenUser,
+    db_session: AsyncSession,
+) -> Course:
+    """
+    The work of clone_course after its checks: files and rows
+
+    clone_course commits them; if this fails, it takes back the rows and removes the files.
+    """
+    import os
+    from src.services.courses.transfer.storage_utils import (
+        is_s3_enabled,
+        file_exists,
+        list_directory,
+    )
+    from collections import defaultdict
+    from src.db.courses.chapters import Chapter
+    from src.db.courses.activities import Activity
+    from src.db.courses.blocks import Block
+    from src.db.courses.course_chapters import CourseChapter
+    from src.db.courses.chapter_activities import ChapterActivity
+    from src.services.courses.uebungsdatenbank import datenbanken_umziehen
 
     # Create the new course
     new_course = Course(
@@ -1210,11 +1317,6 @@ async def clone_course(
         seo=original_course.seo,
         extra_metadata=original_course.extra_metadata,
     )
-
-    # Copy thumbnail files if they exist
-    content_base = "content/orgs"
-    original_course_path = f"{content_base}/{org.org_uuid}/courses/{original_course.course_uuid}"
-    new_course_path = f"{content_base}/{org.org_uuid}/courses/{new_course_uuid}"
 
     # Create new course directory and thumbnails subdirectory (needed for local filesystem)
     if not is_s3_enabled():
@@ -1242,23 +1344,6 @@ async def clone_course(
     db_session.add(new_course)
     await db_session.flush()  # Get new_course.id without committing
     await db_session.refresh(new_course)
-
-    # Make current user the creator
-    if isinstance(current_user, APITokenUser):
-        author_user_id = current_user.created_by_user_id
-    else:
-        author_user_id = current_user.id
-
-    resource_author = ResourceAuthor(
-        resource_uuid=new_course.course_uuid,
-        user_id=author_user_id,
-        authorship=ResourceAuthorshipEnum.CREATOR,
-        authorship_status=ResourceAuthorshipStatusEnum.ACTIVE,
-        creation_date=str(datetime.now()),
-        update_date=str(datetime.now()),
-    )
-    db_session.add(resource_author)
-    await db_session.flush()
 
     # Get original chapters with order
     statement = (
@@ -1298,6 +1383,8 @@ async def clone_course(
 
     # Map old chapter IDs to new chapters
     chapter_id_map = {}
+    # Old activity UUIDs and the new activities; a lesson in two chapters is copied twice
+    copied_activities: list[tuple[str, Activity]] = []
 
     for original_chapter, course_chapter in chapter_results:
         new_chapter_uuid = f"chapter_{uuid4()}"
@@ -1306,6 +1393,7 @@ async def clone_course(
             name=original_chapter.name,
             description=original_chapter.description,
             thumbnail_image=original_chapter.thumbnail_image,
+            lock_type=original_chapter.lock_type,
             chapter_uuid=new_chapter_uuid,
             org_id=original_course.org_id,
             course_id=new_course.id,
@@ -1347,6 +1435,7 @@ async def clone_course(
                 content=new_content,
                 details=new_details,
                 published=original_activity.published,
+                lock_type=original_activity.lock_type,
                 org_id=original_course.org_id,
                 course_id=new_course.id,
                 activity_uuid=new_activity_uuid,
@@ -1357,6 +1446,7 @@ async def clone_course(
 
             db_session.add(new_activity)
             await db_session.flush()  # Get new_activity.id without committing
+            copied_activities.append((original_activity.activity_uuid, new_activity))
 
             # Create ChapterActivity link
             new_chapter_activity = ChapterActivity(
@@ -1449,36 +1539,79 @@ async def clone_course(
                     new_activity.content = _replace_uuids_in_content(new_content, block_uuid_map)
                     db_session.add(new_activity)
 
-    # Single commit for all chapters, activities, blocks, and links
-    await db_session.commit()
-
-    # Increase feature usage for the new course
-    await increase_feature_usage("courses", new_course.org_id, db_session)
-
-    # Get course authors with their roles
-    authors_statement = (
-        select(ResourceAuthor, User)
-        .join(User, ResourceAuthor.user_id == User.id)
-        .where(ResourceAuthor.resource_uuid == new_course.course_uuid)
-        .order_by(ResourceAuthor.id.asc())
-    )
-    author_results = (await db_session.execute(authors_statement)).all()
-
-    # Convert to AuthorWithRole objects
-    authors = [
-        AuthorWithRole(
-            user=UserRead.model_validate(user),
-            authorship=resource_author.authorship,
-            authorship_status=resource_author.authorship_status,
-            creation_date=resource_author.creation_date,
-            update_date=resource_author.update_date
+    # Playground blocks use the copied databases. Only now, because a block may use one of
+    # another lesson of the course.
+    activity_uuid_map = {old: new.activity_uuid for old, new in copied_activities}
+    for original_activity_uuid, new_activity in copied_activities:
+        new_activity.content = datenbanken_umziehen(
+            new_activity.content,
+            lektion=new_activity.activity_uuid,
+            lektionen={**activity_uuid_map, original_activity_uuid: new_activity.activity_uuid},
+            kurs_pfad=new_course_path.removeprefix("content/"),
+            vorhanden=lambda pfad: file_exists(f"content/{pfad}"),
+            fremde_behalten=True,
         )
-        for resource_author, user in author_results
-    ]
+        db_session.add(new_activity)
 
-    course_read = CourseRead(**new_course.model_dump(), authors=authors)
+    # Last, after all files are copied: from here to the commit the provider and the original's
+    # visibility are locked, so the copy cannot take the one from before and the groups from after
+    # a customer was given the original. Whoever was removed meanwhile, or may not change the
+    # original any more, is refused.
+    await anlegen_sperren(db_session, current_user, original_course.org_id)
+    forget_access_answers(request)
+    await check_resource_access(request, db_session, current_user, original_course.course_uuid, AccessAction.UPDATE)
 
-    return CourseRead.model_validate(course_read)
+    # Make current user the creator
+    if isinstance(current_user, APITokenUser):
+        author_user_id = current_user.created_by_user_id
+    else:
+        author_user_id = current_user.id
+
+    resource_author = ResourceAuthor(
+        resource_uuid=new_course.course_uuid,
+        user_id=author_user_id,
+        authorship=ResourceAuthorshipEnum.CREATOR,
+        authorship_status=ResourceAuthorshipStatusEnum.ACTIVE,
+        creation_date=str(datetime.now()),
+        update_date=str(datetime.now()),
+    )
+    db_session.add(resource_author)
+    await db_session.flush()
+
+    sicht = await sicht_sperren(db_session, original_course.id)
+    if sicht is not None:
+        sicht = await erste_sicht(db_session, new_course.org_id, sicht)
+        await sicht_setzen(db_session, new_course.id, sicht, author_user_id)
+    # Whatever the visibility: without its groups the copy would be open to every member
+    # of the org, and the copy of a course that is sold would be free.
+    group_ids = (await db_session.execute(
+        select(UserGroupResource.usergroup_id)
+        .where(UserGroupResource.resource_uuid == original_course.course_uuid)
+    )).scalars().all()
+    for group_id in group_ids:
+        db_session.add(UserGroupResource(
+            usergroup_id=group_id,
+            resource_uuid=new_course.course_uuid,
+            org_id=new_course.org_id,
+            creation_date=str(datetime.now()),
+            update_date=str(datetime.now()),
+        ))
+    await db_session.flush()  # what the database refuses must fail here, where the files are still removed
+
+    return new_course
+
+
+async def _may_manage_contributors(course: Course, user_id: int, db_session: AsyncSession) -> bool:
+    """
+    The rule of services/courses/contributors.py: course leads, and roles that may update every course
+    """
+    if await leitet(db_session, user_id, course.course_uuid):
+        return True
+    try:
+        await require_org_role_permission(user_id, course.org_id, db_session, "courses", "action_update")
+    except HTTPException:
+        return False
+    return True
 
 
 async def get_course_user_rights(
@@ -1556,7 +1689,7 @@ async def get_course_user_rights(
     statement = select(ResourceAuthor).where(
         ResourceAuthor.resource_uuid == course_uuid,
         ResourceAuthor.user_id == rights_acting_user_id
-    )
+    ).order_by(ResourceAuthor.id)
     resource_author = (await db_session.execute(statement)).scalars().first()
     
     if resource_author:
@@ -1637,7 +1770,7 @@ async def get_course_user_rights(
         rights["permissions"]["delete_content"] = True
 
     # CONTRIBUTOR MANAGEMENT permissions
-    if is_course_owner or is_admin or is_maintainer_role:
+    if is_admin or is_maintainer_role or await _may_manage_contributors(course, rights_acting_user_id, db_session):
         rights["permissions"]["manage_contributors"] = True
 
     # ACCESS MANAGEMENT permissions (public, open_to_contributors)

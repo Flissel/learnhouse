@@ -7,7 +7,7 @@ import { markActivityAsComplete, unmarkActivityAsComplete } from '@services/cour
 import { usePathname, useRouter } from 'next/navigation'
 import AuthenticatedClientElement from '@components/Security/AuthenticatedClientElement'
 import { getCourseThumbnailMediaDirectory, getUserAvatarMediaDirectory } from '@services/media/media'
-import { useOrg, useOrgMembership } from '@components/Contexts/OrgContext'
+import { useOrg } from '@components/Contexts/OrgContext'
 import { CourseProvider } from '@components/Contexts/CourseContext'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 import React, { useEffect, useRef, useMemo, lazy, Suspense } from 'react'
@@ -34,6 +34,8 @@ import FixedActivitySecondaryBar from '@components/Pages/Activity/FixedActivityS
 import CourseEndView from '@components/Pages/Activity/CourseEndView'
 import CourseRating from '@components/Learning/CourseRating'
 import LessonLayout from '@components/Pages/Activity/LessonLayout'
+import KursNichtLesbar from '@components/Objects/Courses/KursNichtLesbar'
+import LektionNichtVeroeffentlicht from '@components/Pages/Activity/LektionNichtVeroeffentlicht'
 import { motion, AnimatePresence } from 'motion/react'
 import { Breadcrumbs } from '@components/Objects/Breadcrumbs/Breadcrumbs'
 import { BookCopy } from 'lucide-react'
@@ -246,7 +248,7 @@ function ActivityClient(props: ActivityClientProps) {
   const orgslug = props.orgslug
   const org = useOrg() as any
 
-  const { data: course, isLoading: courseLoading } = useCourseMeta(courseuuid)
+  const { data: course, error: courseError, isLoading: courseLoading } = useCourseMeta(courseuuid)
   const { data: activity, isLoading: activityLoading } = useActivity(activityid)
   const session = useLHSession() as any;
   const pathname = usePathname()
@@ -292,7 +294,9 @@ function ActivityClient(props: ActivityClientProps) {
   const _queryClient = useQueryClient()
 
   // Fetch trail data — shares cache key with course page trail query
-  const { data: trailData } = useTrail(org?.id)
+  // The trail and all files belong to the course's own provider, which may not be the opened one.
+  const { data: trailData } = useTrail(course?.org_id ?? org?.id)
+  const kursOrgUuid = course?.org_uuid ?? org?.org_uuid
 
   // Memoize activity position calculation
   const { allActivities, currentIndex } = useActivityPosition(course, activityid);
@@ -335,19 +339,19 @@ function ActivityClient(props: ActivityClientProps) {
         }
         return (
           <Suspense fallback={<LoadingFallback />}>
-            <LessonLayout content={activity.content} activity={activity} courseUuid={course?.course_uuid} orgUuid={org?.org_uuid} />
+            <LessonLayout content={activity.content} activity={activity} courseUuid={course?.course_uuid} orgUuid={kursOrgUuid} />
           </Suspense>
         );
       case 'TYPE_VIDEO':
         return (
           <Suspense fallback={<LoadingFallback />}>
-            <VideoActivity course={course} activity={activity} />
+            <VideoActivity course={course} activity={activity} orgUuid={kursOrgUuid} />
           </Suspense>
         );
       case 'TYPE_DOCUMENT':
         return (
           <Suspense fallback={<LoadingFallback />}>
-            <DocumentPdfActivity course={course} activity={activity} />
+            <DocumentPdfActivity course={course} activity={activity} orgUuid={kursOrgUuid} />
           </Suspense>
         );
       case 'TYPE_ASSIGNMENT':
@@ -360,7 +364,7 @@ function ActivityClient(props: ActivityClientProps) {
                 AssignmentProvider's gated load before firing its own
                 requests, adding an extra round-trip phase. */}
             <AssignmentSubmissionProvider assignment_uuid={assignment?.assignment_uuid}>
-              <AssignmentProvider assignment_uuid={assignment?.assignment_uuid}>
+              <AssignmentProvider assignment_uuid={assignment?.assignment_uuid} org_uuid={kursOrgUuid}>
                 <AssignmentsTaskProvider>
                   <AssignmentStudentActivity />
                 </AssignmentsTaskProvider>
@@ -377,7 +381,7 @@ function ActivityClient(props: ActivityClientProps) {
       default:
         return null;
     }
-  }, [activity, course, assignment, orgslug]);
+  }, [activity, course, assignment, orgslug, kursOrgUuid]);
 
   // Past the last activity lies the course-end screen holding the certificate.
   const isLastActivity = currentIndex >= 0 && !nextActivity;
@@ -451,6 +455,10 @@ function ActivityClient(props: ActivityClientProps) {
   }
     , [activity, pathname, isFocusMode])
 
+  if (!course && courseError) {
+    return <KursNichtLesbar fehler={courseError} orgslug={orgslug} pfad={`/course/${courseuuid}/activity/${activityid}`} />
+  }
+
   if (courseLoading || !course) {
     return (
       <GeneralWrapperStyled>
@@ -502,6 +510,10 @@ function ActivityClient(props: ActivityClientProps) {
   const chapterNameFromCourse = allActivities[currentIndex]?.chapterName ?? ''
   const displayName = activity?.name ?? activityNameFromCourse
   const displayActivityType = allActivities[currentIndex]?.activity_type
+
+  if (activity?.nicht_gefunden && activityid !== 'end') {
+    return <LektionNichtVeroeffentlicht kursHref={getUriWithOrg(orgslug, '') + `/course/${courseuuid}`} />
+  }
 
   if (activity?.is_locked) {
     const isAuthenticated = session?.status === 'authenticated'
@@ -627,7 +639,7 @@ function ActivityClient(props: ActivityClientProps) {
                                 className="w-[60px] h-[34px] rounded-md drop-shadow-md"
                                 src={course.thumbnail_image
                                   ? getCourseThumbnailMediaDirectory(
-                                      org?.org_uuid,
+                                      kursOrgUuid,
                                       course.course_uuid,
                                       course.thumbnail_image
                                     )
@@ -818,7 +830,7 @@ function ActivityClient(props: ActivityClientProps) {
                                   className="w-[60px] h-[34px] sm:w-[100px] sm:h-[57px] rounded-md drop-shadow-md"
                                   src={course.thumbnail_image
                                     ? getCourseThumbnailMediaDirectory(
-                                        org?.org_uuid,
+                                        kursOrgUuid,
                                         course.course_uuid,
                                         course.thumbnail_image
                                       )
@@ -1077,7 +1089,6 @@ export function MarkStatus(props: {
   const router = useRouter()
   const session = useLHSession() as any;
   const org = useOrg() as any;
-  const { isUserPartOfTheOrg } = useOrgMembership();
   const queryClient = useQueryClient();
   const { track } = useLHAnalytics('learner');
   const _isMobile = useMediaQuery('(max-width: 768px)')
@@ -1180,7 +1191,7 @@ export function MarkStatus(props: {
         session.data?.tokens?.access_token
       );
 
-      await queryClient.invalidateQueries({ queryKey: queryKeys.trail.org(org?.id) });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.trail.org(props.course?.org_id ?? org?.id) });
 
       track(AnalyticsEvent.ActivityMarkedComplete, {
         activity_uuid: props.activity.activity_uuid,
@@ -1223,7 +1234,7 @@ export function MarkStatus(props: {
         session.data?.tokens?.access_token
       );
 
-      await queryClient.invalidateQueries({ queryKey: queryKeys.trail.org(org?.id) });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.trail.org(props.course?.org_id ?? org?.id) });
       await queryClient.invalidateQueries({ queryKey: queryKeys.courses.meta(props.course.course_uuid.replace('course_', '')) });
     } catch (_error) {
       toast.error(t('activities.failed_unmark_complete'));
@@ -1257,8 +1268,8 @@ export function MarkStatus(props: {
     return null;
   }
 
-  // Don't show progress tracking for non-members
-  if (!isUserPartOfTheOrg) {
+  // Whoever is signed in and reads the lesson may report it as done; the API asks for no membership
+  if (!session.data?.user) {
     return null;
   }
 
@@ -1555,7 +1566,7 @@ function AssignmentTools(props: {
         // editors — which remount on the incremented attempt number — hydrate
         // from an empty state and don't briefly re-adopt the previous attempt's
         // answers as their saved baseline (which would submit empty -> 0%).
-        queryClient.setQueryData(queryKeys.assignments.taskSubmission(props.assignment?.assignment_uuid), {});
+        queryClient.setQueriesData({ queryKey: queryKeys.assignments.taskSubmission(props.assignment?.assignment_uuid) }, {});
         // Pull the fresh per-task batch + the user submission so the task
         // editors snap back to an empty state without a hard reload.
         queryClient.invalidateQueries({ queryKey: queryKeys.assignments.submission(props.assignment?.assignment_uuid) });

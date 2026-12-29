@@ -1,8 +1,9 @@
-"""Teil B administration: roles, protection rules, invitation links and groups.
+"""Teil B administration: roles, protection rules, invitation links, groups and people.
 
 Roles map onto what LearnHouse already has: Root is ``user.is_superadmin`` (read from the
 database), Admin is ``role_id 1``, Kursleiter ``role_id 3`` and Teilnehmende ``role_id 4`` in
-``userorganization``. Rights hold only inside the own provider; Root may act everywhere.
+``userorganization``. Rights hold only inside the own provider; Root may act everywhere. Whoever leads
+a course without such a role manages this course only: its groups, and who visits it (``Bereich``).
 
 The LearnHouse services for group members, group resources and org removal
 (``add_users_to_usergroup``, ``remove_users_from_usergroup``, ``add_resources_to_usergroup``,
@@ -22,14 +23,14 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import IntEnum
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from sqlalchemy import delete, func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.courses.courses import Course
@@ -41,8 +42,12 @@ from src.db.usergroup_user import UserGroupUser
 from src.db.usergroups import UserGroup
 from src.db.users import PublicUser, User
 from src.security.org_auth import enforce_org_mfa
-from src.security.rbac import AccessAction, AccessContext, check_resource_access
-from src.services.learning.kurs_kennung import _course_id
+from src.security.rbac import AccessAction, AccessContext, check_resource_access, preload_course_access
+from src.services.demo.guards import hide_other_visitors, is_demo_org
+from src.services.learning.besuch import besuche_im_anbieter, verlaeufe_von
+from src.services.learning.kurs_kennung import _course_id, kennung_oder_nichts
+from src.services.learning.sichtbarkeit import fuer_alle_lesbare, sichten_von
+from src.services.learning.uebungen import kurse_mit_uebungen, uebungen_abfrage
 
 LINK_ABGELAUFEN = "Dieser Einladungslink ist abgelaufen."
 LINK_ZURUECKGEZOGEN = "Dieser Einladungslink wurde zurückgezogen."
@@ -50,8 +55,10 @@ LINK_UNBEKANNT = "Diesen Einladungslink gibt es nicht."
 GRUPPE_GESCHLOSSEN = "Diese Gruppe ist geschlossen."
 ROOT_BLEIBT = "Das Root-Konto kann nicht entfernt werden."
 KEIN_ADMIN_ENTFERNEN = "Kursleiter können keine Admins entfernen."
+LEITET_KURSE = "Diese Person leitet Kurse. Entfernen kann sie nur ein Admin."
 LETZTER_ADMIN = "Der letzte Admin eines Anbieters kann nicht entfernt werden."
 NICHT_ERLAUBT = "Nicht erlaubt."
+GERADE_GEAENDERT = "Ihre Mitgliedschaft hat sich gerade geändert. Bitte öffnen Sie den Link noch einmal."
 
 
 def gruppe_voll_text(hoechstens: int) -> str:
@@ -126,11 +133,21 @@ class GruppeKurz:
 
 @dataclass(frozen=True)
 class KursEintrag:
-    course_id: str
+    """A course the person may open, and what it is to her."""
+
+    course_id: str | None  # the Learning id; without one there is no practice and no hand-over
     course_uuid: str
     titel: str
-    gruppen: list[GruppeKurz]
+    beschreibung: str
+    bild: str | None  # file name below the course's own provider (``org_uuid``)
     org_id: int
+    org_uuid: str
+    sichtbarkeit: str | None
+    leitet: bool
+    besucht_am: datetime | None
+    zuletzt: datetime | None
+    hat_uebungen: bool
+    gruppen: list[GruppeKurz]
 
 
 @dataclass(frozen=True)
@@ -220,6 +237,58 @@ async def _darf_verwalten(db: AsyncSession, akteur_id: int, org_id: int) -> Roll
     return rolle
 
 
+@dataclass(frozen=True)
+class Bereich:
+    """What a person manages at a provider: everything by her role, or else the courses she leads."""
+
+    rolle: Rolle
+    geleitet: frozenset[str]  # ``course_uuid``
+
+    @property
+    def alles(self) -> bool:
+        return self.rolle in _VERWALTEN
+
+    @property
+    def darf_leitung(self) -> bool:
+        """Give and take leads, as ``leitung_geben`` has it."""
+        return self.rolle in (Rolle.ROOT, Rolle.ADMIN)
+
+    def umfasst(self, course_uuid: str) -> bool:
+        return self.alles or course_uuid in self.geleitet
+
+    def darf_einstellen(self, course_uuid: str) -> bool:
+        """Choose the course's visibility, as ``darf_kurs_einstellen`` has it."""
+        return self.darf_leitung or course_uuid in self.geleitet
+
+
+async def verwaltungsbereich(db: AsyncSession, akteur_id: int, org_id: int) -> Bereich:
+    """``_darf_verwalten`` that also admits whoever leads a course of the provider."""
+    from src.services.learning.kursleitung import geleitete_kurse  # imports this module
+
+    rolle = await _rolle_nach_id(db, akteur_id, org_id)
+    if rolle is None:
+        raise Verweigert()
+    bereich = Bereich(rolle=rolle, geleitet=frozenset(await geleitete_kurse(db, akteur_id, org_id)))
+    if not bereich.alles and not bereich.geleitet:
+        raise Verweigert()
+    await enforce_org_mfa(akteur_id, org_id, db)
+    return bereich
+
+
+async def _darf_kurs_verwalten(db: AsyncSession, akteur_id: int, org_id: int, course_uuid: str) -> None:
+    if not (await verwaltungsbereich(db, akteur_id, org_id)).umfasst(course_uuid):
+        raise Verweigert()
+
+
+async def _verwalten_beginnen(db: AsyncSession, akteur_id: int, org_id: int) -> Rolle:
+    """``_darf_verwalten`` for a change that depends on who is a member: locks the provider, then asks again."""
+    from src.services.learning.austritt import anbieter_sperren  # imports this module
+
+    await _darf_verwalten(db, akteur_id, org_id)
+    await anbieter_sperren(db, org_id)
+    return await _darf_verwalten(db, akteur_id, org_id)
+
+
 def _neuer_link(
     *, art: str, org_id: int, akteur_id: int, jetzt: datetime, gruppe_id: int | None = None
 ) -> tuple[LearningLink, str]:
@@ -248,12 +317,12 @@ async def link_erzeugen(
 
     Group links come only from ``gruppe_anlegen``. Returns the record and the plain token."""
     akteur_id = akteur.id
-    jetzt = _utc(jetzt)
     if art not in _LINK_ROLLE:
         raise ValueError("unknown link type")
     if art == "gruppe" or gruppe_id is not None:
         raise Verweigert()
-    rolle = await _darf_verwalten(db, akteur_id, org_id)
+    rolle = await _verwalten_beginnen(db, akteur_id, org_id)
+    jetzt = _utc(jetzt)
     if art == "admin" and rolle is not Rolle.ROOT:
         raise Verweigert()
     if await db.get(Organization, org_id) is None:
@@ -266,12 +335,18 @@ async def link_erzeugen(
 
 
 async def gueltiger_link(
-    db: AsyncSession, token: str, jetzt: datetime | None = None
+    db: AsyncSession, token: str, jetzt: datetime | None = None, frisch: bool = False
 ) -> tuple[LearningLink, LearningGruppe | None]:
-    """The link for this token if it can still be redeemed, else ``LinkUngueltig``."""
+    """The link for this token if it can still be redeemed, else ``LinkUngueltig``.
+
+    ``frisch``: as the database has it now, whatever this session read before."""
     jetzt = _utc(jetzt)
     link = (
-        await db.execute(select(LearningLink).where(LearningLink.token_sha256 == _hash(token)))
+        await db.execute(
+            select(LearningLink)
+            .where(LearningLink.token_sha256 == _hash(token))
+            .execution_options(populate_existing=frisch)
+        )
     ).scalars().first()
     if link is None:
         raise LinkUngueltig("unbekannt")
@@ -281,11 +356,24 @@ async def gueltiger_link(
         raise LinkUngueltig("abgelaufen")
     gruppe = None
     if link.art == "gruppe":
-        gruppe = await db.get(LearningGruppe, link.gruppe_id) if link.gruppe_id is not None else None
+        if link.gruppe_id is not None:
+            gruppe = await db.get(LearningGruppe, link.gruppe_id, populate_existing=frisch)
         if gruppe is None:
             raise LinkUngueltig("unbekannt")
         if not gruppe.offen:
             raise LinkUngueltig("gruppe_geschlossen")
+    return link, gruppe
+
+
+async def _link_fuer(
+    db: AsyncSession, token: str, user_id: int, jetzt: datetime | None, frisch: bool = False
+) -> tuple[LearningLink, LearningGruppe | None]:
+    """``gueltiger_link`` for this person: once she was removed from the provider or lowered in it, no
+    link created before counts for her."""
+    link, gruppe = await gueltiger_link(db, token, jetzt, frisch)
+    vermerk = await db.get(LearningEntfernung, (user_id, link.org_id), populate_existing=frisch)
+    if vermerk is not None and _utc(vermerk.entfernt_am) >= _utc(link.erstellt_am):
+        raise LinkUngueltig("zurueckgezogen")
     return link, gruppe
 
 
@@ -299,22 +387,25 @@ async def _in_gruppe(db: AsyncSession, gruppe: LearningGruppe, user_id: int) -> 
     ).scalars().first() is not None
 
 
-async def mitglieder_zahl(db: AsyncSession, gruppe: LearningGruppe) -> int:
-    """Members of the group as ``gruppe_person`` counts them: in its usergroup and in its provider."""
-    return int(
-        (
-            await db.execute(
-                select(func.count(func.distinct(UserGroupUser.user_id)))
-                .join(UserGroup, UserGroup.id == UserGroupUser.usergroup_id)
-                .join(
-                    UserOrganization,
-                    (UserOrganization.user_id == UserGroupUser.user_id)
-                    & (UserOrganization.org_id == UserGroup.org_id),
-                )
-                .where(UserGroupUser.usergroup_id == gruppe.usergroup_id)
-            )
-        ).scalar_one()
+async def mitglieder_zahlen(db: AsyncSession, usergroup_ids: Collection[int]) -> dict[int, int]:
+    """Members per group as ``gruppe_person`` counts them: in its usergroup and in its provider.
+
+    An empty group is missing from the result."""
+    zeilen = await db.execute(
+        select(UserGroupUser.usergroup_id, func.count(func.distinct(UserGroupUser.user_id)))
+        .join(UserGroup, UserGroup.id == UserGroupUser.usergroup_id)
+        .join(
+            UserOrganization,
+            (UserOrganization.user_id == UserGroupUser.user_id) & (UserOrganization.org_id == UserGroup.org_id),
+        )
+        .where(UserGroupUser.usergroup_id.in_(list(usergroup_ids)))
+        .group_by(UserGroupUser.usergroup_id)
     )
+    return {int(usergroup_id): int(zahl) for usergroup_id, zahl in zeilen.all()}
+
+
+async def mitglieder_zahl(db: AsyncSession, gruppe: LearningGruppe) -> int:
+    return (await mitglieder_zahlen(db, [gruppe.usergroup_id])).get(gruppe.usergroup_id, 0)
 
 
 async def gruppen_kapazitaet(
@@ -353,23 +444,44 @@ async def link_einloesen(
     user: Person,
     jetzt: datetime | None = None,
     kapazitaet: Kapazitaet | None = None,
+    neues_konto: bool = False,
 ) -> Einloesung:
     """Redeem a link: new members get the link's role, members are only ever upgraded.
 
     A group link also adds the person to the group's ``usergroup``, unless the group is full
-    (``kapazitaet``, checked before anything is written)."""
-    user_id = user.id
-    link, gruppe = await gueltiger_link(db, token, jetzt)
-    org_id = link.org_id
-    # A link created before the person's removal from this provider does not readmit her.
-    vermerk = await db.get(LearningEntfernung, (user_id, org_id))
-    if vermerk is not None and _utc(vermerk.entfernt_am) >= _utc(link.erstellt_am):
-        raise LinkUngueltig("zurueckgezogen")
-    await platz_pruefen(db, gruppe, user_id, kapazitaet)
-    neue_rolle = _LINK_ROLLE[link.art]
-    jetzt_text = str(datetime.now())
+    (``kapazitaet``, checked before anything is written).
 
+    A role above Teilnehmende is gained only while the person meets the provider's two-factor and
+    sign-in rules (403 as in ``_darf_verwalten``). Leaving and rejoining must not help: the rules hold
+    without a membership too, and a fresh one starts no new grace period. Joining as Teilnehmende stays
+    open. ``neues_konto``: the account was created for this very link and has neither session nor second
+    factor yet, so the rules apply from its first use.
+
+    The slow checks come first. Then the provider is locked, and whatever may have changed meanwhile is
+    read again before anything is written."""
+    from src.services.learning.austritt import anbieter_sperren  # imports this module
+
+    user_id = user.id
+    link, gruppe = await _link_fuer(db, token, user_id, jetzt)
+    org_id = link.org_id
+    neue_rolle = _LINK_ROLLE[link.art]
+
+    def _hoechste(mitgliedschaften: list[UserOrganization]) -> Rolle:
+        return min((_rang(m.role_id) for m in mitgliedschaften), default=Rolle.TEILNEHMEND)
+
+    darf_steigen = neues_konto
+    if not neues_konto and neue_rolle < _hoechste(await _mitgliedschaften(db, user_id, org_id)):
+        await enforce_org_mfa(user_id, org_id, db, count_join_date=False)
+        darf_steigen = True
+    await platz_pruefen(db, gruppe, user_id, kapazitaet)
+
+    await anbieter_sperren(db, org_id)
+    link, gruppe = await _link_fuer(db, token, user_id, jetzt, frisch=True)
     mitgliedschaften = await _mitgliedschaften(db, user_id, org_id)
+    bisher = _hoechste(mitgliedschaften)
+    if neue_rolle < bisher and not darf_steigen:  # she left meanwhile; the rules were not checked
+        raise HTTPException(status_code=409, detail=GERADE_GEAENDERT)
+    jetzt_text = str(datetime.now())
     if not mitgliedschaften:
         db.add(
             UserOrganization(
@@ -377,7 +489,7 @@ async def link_einloesen(
                 creation_date=jetzt_text, update_date=jetzt_text,
             )
         )
-    elif neue_rolle < min(_rang(m.role_id) for m in mitgliedschaften):
+    elif neue_rolle < bisher:
         for mitgliedschaft in mitgliedschaften:
             mitgliedschaft.role_id = int(neue_rolle)
             mitgliedschaft.update_date = jetzt_text
@@ -437,9 +549,13 @@ async def gruppe_anlegen(
     jetzt: datetime | None = None,
 ) -> tuple[LearningGruppe, str]:
     """A group for one course of this provider: ``usergroup``, course resource, group link."""
+    from src.services.learning.austritt import anbieter_sperren  # imports this module
+
     akteur_id = akteur.id
+    await _darf_kurs_verwalten(db, akteur_id, org_id, course_uuid)
+    await anbieter_sperren(db, org_id)
+    await _darf_kurs_verwalten(db, akteur_id, org_id, course_uuid)
     jetzt = _utc(jetzt)
-    await _darf_verwalten(db, akteur_id, org_id)
     kurs = (
         await db.execute(
             select(Course).where(Course.course_uuid == course_uuid, Course.org_id == org_id)
@@ -483,24 +599,26 @@ async def gruppe_anlegen(
     return gruppe, token
 
 
-async def _gruppe_mit_org(db: AsyncSession, gruppe_id: int) -> tuple[LearningGruppe, int]:
+async def _gruppe_mit_kurs(db: AsyncSession, gruppe_id: int) -> tuple[LearningGruppe, int, str]:
+    """The group, its provider and the ``course_uuid`` of its course."""
     zeile = (
         await db.execute(
-            select(LearningGruppe, UserGroup.org_id)
+            select(LearningGruppe, UserGroup.org_id, Course.course_uuid)
             .join(UserGroup, UserGroup.id == LearningGruppe.usergroup_id)
+            .join(Course, Course.id == LearningGruppe.course_id)
             .where(LearningGruppe.id == gruppe_id)
         )
     ).first()
     if zeile is None:
         raise Verweigert()
-    return zeile[0], int(zeile[1])
+    return zeile[0], int(zeile[1]), zeile[2]
 
 
 async def gruppe_schliessen(db: AsyncSession, akteur: Person, gruppe_id: int) -> None:
     """Close a group: its link no longer admits anyone; members keep access."""
     akteur_id = akteur.id
-    gruppe, org_id = await _gruppe_mit_org(db, gruppe_id)
-    await _darf_verwalten(db, akteur_id, org_id)
+    gruppe, org_id, course_uuid = await _gruppe_mit_kurs(db, gruppe_id)
+    await _darf_kurs_verwalten(db, akteur_id, org_id, course_uuid)
     if gruppe.offen:
         gruppe.offen = False
         await db.commit()
@@ -509,52 +627,23 @@ async def gruppe_schliessen(db: AsyncSession, akteur: Person, gruppe_id: int) ->
 async def person_entfernen(
     db: AsyncSession, akteur: Person, org_id: int, user_id: int, jetzt: datetime | None = None
 ) -> None:
-    """Remove a person from the provider and all its groups; ``learning_person`` stays.
+    """Remove a person from the provider, all its groups and courses (as author); ``learning_person`` stays.
 
-    Protection rules: Root cannot be removed, a Kursleiter cannot remove an Admin, and the
-    last Admin of a provider stays. A removal note (``learning_entfernung``) keeps links
-    created before the removal from readmitting her; a link created afterwards does."""
+    Protection rules: Root cannot be removed, a Kursleiter cannot remove an Admin or whoever leads
+    a course of the provider, and the last Admin of a provider stays. A removal note
+    (``learning_entfernung``) keeps links created before the removal from readmitting her; a link
+    created afterwards does. Whoever removes herself leaves as by ``leave_org``: leading a course does
+    not stop her, and there is no note."""
+    from src.services.learning.austritt import entfernen_pruefen, mitgliedschaft_beenden  # imports this module
+
     akteur_id = akteur.id
-    jetzt = _utc(jetzt)
-    akteur_rolle = await _darf_verwalten(db, akteur_id, org_id)
-    if await _ist_root(db, user_id):
-        raise Verweigert(ROOT_BLEIBT)
-    ziel_rolle = await _rolle_nach_id(db, user_id, org_id)
-    if ziel_rolle is None:
+    await _verwalten_beginnen(db, akteur_id, org_id)
+    if await _rolle_nach_id(db, user_id, org_id) is None:
         raise Verweigert()
-    if ziel_rolle is Rolle.ADMIN:
-        if akteur_rolle is Rolle.KURSLEITER:
-            raise Verweigert(KEIN_ADMIN_ENTFERNEN)
-        admins = set(
-            (
-                await db.execute(
-                    select(UserOrganization.user_id).where(
-                        UserOrganization.org_id == org_id,
-                        UserOrganization.role_id == int(Rolle.ADMIN),
-                    )
-                )
-            ).scalars().all()
-        )
-        if admins <= {user_id}:
-            raise Verweigert(LETZTER_ADMIN)
+    selbst = user_id == akteur_id
+    await entfernen_pruefen(db, akteur_id, org_id, [user_id], selbst=selbst)
 
-    gruppen_des_anbieters = select(UserGroup.id).where(UserGroup.org_id == org_id)
-    await db.execute(
-        delete(UserGroupUser).where(
-            UserGroupUser.user_id == user_id,
-            UserGroupUser.usergroup_id.in_(gruppen_des_anbieters),
-        )
-    )
-    await db.execute(
-        delete(UserOrganization).where(
-            UserOrganization.user_id == user_id, UserOrganization.org_id == org_id
-        )
-    )
-    vermerk = await db.get(LearningEntfernung, (user_id, org_id))
-    if vermerk is None:
-        db.add(LearningEntfernung(user_id=user_id, org_id=org_id, entfernt_am=jetzt))
-    else:
-        vermerk.entfernt_am = jetzt
+    await mitgliedschaft_beenden(db, user_id, org_id, akteur_id=akteur_id, entfernt=not selbst, jetzt=jetzt)
     await db.commit()
     _invalidate_session(user_id)
 
@@ -563,7 +652,10 @@ async def person_entfernen(
 class AnbieterRolle:
     org_id: int
     org_name: str
+    slug: str  # the provider's address in the web
+    demo: bool  # its courses are never open to all
     rolle: Rolle
+    darf_verwalten: bool  # by role or by leading a course there; the provider's sign-in rules aside
 
 
 @dataclass(frozen=True)
@@ -581,13 +673,26 @@ class LinkEintrag:
 
 
 @dataclass(frozen=True)
+class KursKurz:
+    course_uuid: str
+    titel: str
+
+
+@dataclass(frozen=True)
+class BesuchterKurs(KursKurz):
+    begonnen_am: datetime
+
+
+@dataclass(frozen=True)
 class PersonEintrag:
-    """A member of a provider, without e-mail address."""
+    """A person at a provider and her courses there, without e-mail address."""
 
     user_id: int
     anzeigename: str
-    rolle: Rolle
+    rolle: Rolle | None  # None: visits a course without being a member
     gruppen: list[str]
+    leitet: list[KursKurz]
+    besucht: list[BesuchterKurs]  # the latest begin first
 
 
 async def ist_root(db: AsyncSession, user: Person) -> bool:
@@ -595,25 +700,39 @@ async def ist_root(db: AsyncSession, user: Person) -> bool:
     return await _ist_root(db, user.id)
 
 
+def _anbieter_rolle(anbieter: Organization, rolle: Rolle, darf_verwalten: bool) -> AnbieterRolle:
+    return AnbieterRolle(
+        org_id=int(anbieter.id), org_name=anbieter.name, slug=anbieter.slug, demo=bool(anbieter.is_demo),
+        rolle=rolle, darf_verwalten=darf_verwalten,
+    )
+
+
 async def rollen_der_person(db: AsyncSession, user: Person) -> list[AnbieterRolle]:
     """The person's role per provider; Root gets every provider as Root."""
+    from src.services.learning.kursleitung import anbieter_mit_leitung  # imports this module
+
     user_id = user.id
     if await _ist_root(db, user_id):
         anbieter = (await db.execute(select(Organization).order_by(Organization.id))).scalars().all()
-        return [AnbieterRolle(org_id=int(o.id), org_name=o.name, rolle=Rolle.ROOT) for o in anbieter]
+        return [_anbieter_rolle(o, Rolle.ROOT, True) for o in anbieter]
     rang: dict[int, Rolle] = {}
-    namen: dict[int, str] = {}
-    for org_id, org_name, role_id in (
+    anbieter_nach_id: dict[int, Organization] = {}
+    for anbieter, role_id in (
         await db.execute(
-            select(UserOrganization.org_id, Organization.name, UserOrganization.role_id)
+            select(Organization, UserOrganization.role_id)
+            .select_from(UserOrganization)
             .join(Organization, Organization.id == UserOrganization.org_id)
             .where(UserOrganization.user_id == user_id)
         )
     ).all():
-        org_id = int(org_id)
+        org_id = int(anbieter.id)
         rang[org_id] = min(rang.get(org_id, Rolle.TEILNEHMEND), _rang(role_id))
-        namen[org_id] = org_name
-    return [AnbieterRolle(org_id=o, org_name=namen[o], rolle=rang[o]) for o in sorted(rang)]
+        anbieter_nach_id[org_id] = anbieter
+    mit_leitung = await anbieter_mit_leitung(db, user_id)
+    return [
+        _anbieter_rolle(anbieter_nach_id[o], rang[o], rang[o] in _VERWALTEN or o in mit_leitung)
+        for o in sorted(rang)
+    ]
 
 
 async def aktive_links(
@@ -623,34 +742,39 @@ async def aktive_links(
     jetzt: datetime | None = None,
     kapazitaet: Kapazitaet | None = None,
 ) -> list[LinkEintrag]:
-    """Links of the provider that still admit someone (admin links: shown to Root only).
+    """Links of the provider that still admit someone (admin links: shown to Root only; without a role
+    at the provider: only the group links of the courses the person leads).
 
     Group links carry the number of members and, from ``kapazitaet``, how many the canvas holds."""
     akteur_id = akteur.id
     jetzt = _utc(jetzt)
-    rolle = await _darf_verwalten(db, akteur_id, org_id)
+    bereich = await verwaltungsbereich(db, akteur_id, org_id)
     zeilen = (
         await db.execute(
-            select(LearningLink, UserGroup.name, LearningGruppe.offen)
+            # The course comes along for ``gruppen_kapazitaet``, which then finds it in the session.
+            select(LearningLink, LearningGruppe, UserGroup.name, Course)
             .outerjoin(LearningGruppe, LearningGruppe.id == LearningLink.gruppe_id)
             .outerjoin(UserGroup, UserGroup.id == LearningGruppe.usergroup_id)
+            .outerjoin(Course, Course.id == LearningGruppe.course_id)
             .where(LearningLink.org_id == org_id, LearningLink.zurueckgezogen_am.is_(None))
             .order_by(LearningLink.id)
         )
     ).all()
+    zahlen = await mitglieder_zahlen(db, [gruppe.usergroup_id for _, gruppe, _, _ in zeilen if gruppe is not None])
     eintraege: list[LinkEintrag] = []
     plaetze: dict[int, int | None] = {}  # per course: one question to learning-mcp per listing
-    for link, gruppenname, offen in zeilen:
+    for link, gruppe, gruppenname, kurs in zeilen:
         if link.laeuft_ab is not None and jetzt >= _utc(link.laeuft_ab):
             continue
-        if link.art == "gruppe" and not offen:
+        if link.art == "gruppe" and (gruppe is None or not gruppe.offen):
             continue
-        if link.art == "admin" and rolle is not Rolle.ROOT:
+        if link.art == "admin" and bereich.rolle is not Rolle.ROOT:
+            continue
+        if not bereich.alles and (kurs is None or not bereich.umfasst(kurs.course_uuid)):
             continue
         mitglieder = hoechstens = None
-        gruppe = await db.get(LearningGruppe, link.gruppe_id) if link.gruppe_id is not None else None
         if gruppe is not None:
-            mitglieder = await mitglieder_zahl(db, gruppe)
+            mitglieder = zahlen.get(gruppe.usergroup_id, 0)
             if gruppe.course_id not in plaetze:
                 plaetze[gruppe.course_id] = await gruppen_kapazitaet(db, gruppe, kapazitaet)
             hoechstens = plaetze[gruppe.course_id]
@@ -669,42 +793,84 @@ def _anzeigename(user: User) -> str:
     return f"{user.first_name or ''} {user.last_name or ''}".strip() or user.username
 
 
-async def personen_des_anbieters(db: AsyncSession, akteur: Person, org_id: int) -> list[PersonEintrag]:
-    """Members of the provider with role and Teil-B groups; for Root, Admin, Kursleiter."""
+def nach_name(user: User) -> tuple[str, int]:
+    return _anzeigename(user).casefold(), int(user.id)
+
+
+async def nur_zeigbare(db: AsyncSession, abfrage: Select, bereich: Bereich, akteur_id: int, org_id: int) -> Select:
+    """A query that returns accounts of the provider (``User``), without the demo's other visitors."""
+    if bereich.rolle is not Rolle.ROOT and await is_demo_org(org_id, db):
+        return hide_other_visitors(abfrage, akteur_id)
+    return abfrage
+
+
+async def personen_des_anbieters(
+    request: Request, db: AsyncSession, akteur: Person, org_id: int
+) -> list[PersonEintrag]:
+    """Members of the provider with role, Teil-B groups and the courses they lead and visit.
+
+    Courses are named only if the person asking has them in her own list (``sichtbare_kurse``). Without a
+    role at the provider she gets those members who visit a course she leads or are in one of its groups,
+    and nothing about any other course. Root also gets the visitors who are not members."""
+    from src.services.learning.kursleitung import leitungen_im_anbieter  # imports this module
+    from src.services.learning.kursverwaltung import sichtbare_kurse  # imports this module
+
     akteur_id = akteur.id
-    await _darf_verwalten(db, akteur_id, org_id)
+    bereich = await verwaltungsbereich(db, akteur_id, org_id)
+    kurse = [k.kurs for k in await sichtbare_kurse(request, db, akteur_id, org_id, bereich)]
     rang: dict[int, Rolle] = {}
     konten: dict[int, User] = {}
+    mitglieder = (
+        select(User, UserOrganization.role_id)
+        .join(UserOrganization, UserOrganization.user_id == User.id)
+        .where(UserOrganization.org_id == org_id)
+    )
     for konto, role_id in (
-        await db.execute(
-            select(User, UserOrganization.role_id)
-            .join(UserOrganization, UserOrganization.user_id == User.id)
-            .where(UserOrganization.org_id == org_id)
-        )
+        await db.execute(await nur_zeigbare(db, mitglieder, bereich, akteur_id, org_id))
     ).all():
         konten[int(konto.id)] = konto
         rang[int(konto.id)] = min(rang.get(int(konto.id), Rolle.TEILNEHMEND), _rang(role_id))
-    root_ids = {i for i, konto in konten.items() if konto.is_superadmin}
+
+    besucht: dict[int, list[BesuchterKurs]] = {}
+    nach_id = {int(kurs.id): kurs for kurs in kurse}
+    for user_id, course_pk, beginn in await besuche_im_anbieter(db, org_id):
+        if (kurs := nach_id.get(course_pk)) is not None:
+            besucht.setdefault(user_id, []).append(
+                BesuchterKurs(course_uuid=kurs.course_uuid, titel=kurs.name, begonnen_am=beginn)
+            )
+    if bereich.rolle is Rolle.ROOT:
+        fremde = await db.execute(select(User).where(User.id.in_(set(besucht) - set(konten))))
+        konten.update({int(konto.id): konto for konto in fremde.scalars().all()})
+
+    leitet: dict[int, set[str]] = {}
+    if bereich.alles:
+        for course_uuid, konto in (await db.execute(leitungen_im_anbieter(org_id))).all():
+            leitet.setdefault(int(konto.id), set()).add(course_uuid)
 
     gruppen: dict[int, list[str]] = {}
-    for user_id, gruppenname in (
+    for user_id, course_pk, gruppenname in (
         await db.execute(
-            select(UserGroupUser.user_id, UserGroup.name)
+            select(UserGroupUser.user_id, LearningGruppe.course_id, UserGroup.name)
             .join(UserGroup, UserGroup.id == UserGroupUser.usergroup_id)
             .join(LearningGruppe, LearningGruppe.usergroup_id == UserGroup.id)
             .where(UserGroup.org_id == org_id)
         )
     ).all():
-        gruppen.setdefault(int(user_id), []).append(gruppenname)
+        if bereich.alles or course_pk in nach_id:
+            gruppen.setdefault(int(user_id), []).append(gruppenname)
 
     return [
         PersonEintrag(
             user_id=i,
-            anzeigename=_anzeigename(konten[i]),
-            rolle=Rolle.ROOT if i in root_ids else rang[i],
+            anzeigename=_anzeigename(konto),
+            rolle=Rolle.ROOT if konto.is_superadmin else rang.get(i),
             gruppen=sorted(gruppen.get(i, [])),
+            leitet=[KursKurz(course_uuid=k.course_uuid, titel=k.name)
+                    for k in kurse if k.course_uuid in leitet.get(i, ())],
+            besucht=sorted(besucht.get(i, []), key=lambda b: b.begonnen_am, reverse=True),
         )
-        for i in sorted(konten, key=lambda k: (_anzeigename(konten[k]).casefold(), k))
+        for i, konto in sorted(konten.items(), key=lambda eintrag: nach_name(eintrag[1]))
+        if bereich.alles or i in besucht or i in gruppen
     ]
 
 
@@ -729,11 +895,8 @@ async def _anbieter_ids(db: AsyncSession, user_id: int) -> set[int]:
     )
 
 
-async def _kurs_kandidaten(
-    db: AsyncSession, user_id: int, org_ids: set[int]
-) -> list[tuple[str, Course, list[GruppeKurz]]]:
-    """Learning courses of these providers that are published or assigned to one of the person's groups:
-    the Learning id, the course and her groups for it. No statement about who may open them."""
+async def _gruppen_je_kurs(db: AsyncSession, user_id: int, org_ids: set[int]) -> dict[int, list[GruppeKurz]]:
+    """The person's learning groups at these providers, by the id of their course."""
     gruppen: dict[int, list[GruppeKurz]] = {}
     for course_pk, gruppe_id, gruppenname in (
         await db.execute(
@@ -744,38 +907,23 @@ async def _kurs_kandidaten(
         )
     ).all():
         gruppen.setdefault(int(course_pk), []).append(GruppeKurz(id=int(gruppe_id), name=gruppenname))
-
-    kurse = (
-        await db.execute(
-            select(Course)
-            .where(Course.org_id.in_(org_ids))
-            .where(Course.published.is_(True) | Course.id.in_(list(gruppen)))
-            .order_by(Course.name, Course.id)
-        )
-    ).scalars().all()
-
-    kandidaten: list[tuple[str, Course, list[GruppeKurz]]] = []
-    for kurs in kurse:
-        try:
-            course_id = _course_id(kurs)
-        except HTTPException:  # not a Learning course (no stable uuid): not offered
-            continue
-        kandidaten.append((course_id, kurs, sorted(gruppen.get(int(kurs.id), []), key=lambda g: (g.name, g.id))))
-    return kandidaten
+    return {course_pk: sorted(liste, key=lambda g: (g.name, g.id)) for course_pk, liste in gruppen.items()}
 
 
 async def kurse_der_person(
     request: Request, db: AsyncSession, user: Person, org_id: int | None = None
 ) -> list[KursEintrag]:
-    """The one place that decides which courses a person may open in the learning area.
+    """The one course list: „Kurse“, „Lernen“, the hand-over and the Lern-Hülle all take it from here.
 
-    Candidates are the courses of all her providers (or only of ``org_id``) that are published or
-    assigned to one of her groups; of these she gets the ones whose course page she may open.
+    Candidates are the published courses of her providers and those open to all („alle“) of any provider
+    (``org_id`` narrows both down); of these she gets the ones whose course page she may open. Drafts are
+    missing for everybody, also for whoever may edit them. A course without a Learning id is listed, but
+    hand-over and Hülle have to leave it out.
     ``user`` need not be the person of ``request`` (the Lern-Hülle asks through the service route)."""
+    from src.services.learning.kursleitung import geleitete_kurse  # imports this module
+
     user_id = user.id
     org_ids = await _anbieter_ids(db, user_id)
-    if org_id is not None:
-        org_ids &= {org_id}
     if not org_ids:
         return []
     konto = (await db.execute(select(User).where(User.id == user_id))).scalars().first()
@@ -785,17 +933,52 @@ async def kurse_der_person(
     # One object for all courses: the check keeps its answers per request and per this very object.
     person = PublicUser(**konto.model_dump())
 
+    nur_anbieter = [] if org_id is None else [Course.org_id == org_id]
+    fuer_alle = await fuer_alle_lesbare(db, user_id, *nur_anbieter)
+    kandidaten = (
+        await db.execute(
+            select(Course, Organization.org_uuid)
+            .join(Organization, Organization.id == Course.org_id)
+            .where(Course.published.is_(True), *nur_anbieter)
+            .where(Course.org_id.in_(org_ids) | Course.course_uuid.in_(fuer_alle))
+            .order_by(Course.name, Course.id)
+        )
+    ).all()
+    await preload_course_access(request, db, person, [kurs for kurs, _ in kandidaten])
+    kurse = [
+        (kurs, org_uuid)
+        for kurs, org_uuid in kandidaten
+        if await _darf_kurs_oeffnen(request, db, person, kurs.course_uuid)
+    ]
+    if not kurse:
+        return []
+
+    course_ids = [int(kurs.id) for kurs, _ in kurse]
+    sichten = await sichten_von(db, course_ids)
+    geleitet = await geleitete_kurse(db, user_id)
+    verlaeufe = await verlaeufe_von(db, user_id)
+    mit_uebungen = kurse_mit_uebungen((await db.execute(uebungen_abfrage(Course.id.in_(course_ids)))).tuples())
+    gruppen = await _gruppen_je_kurs(db, user_id, org_ids)
+
     eintraege: list[KursEintrag] = []
-    for course_id, kurs, gruppen in await _kurs_kandidaten(db, user_id, org_ids):
-        if not await _darf_kurs_oeffnen(request, db, person, kurs.course_uuid):
-            continue
+    for kurs, org_uuid in kurse:
+        course_id = kennung_oder_nichts(kurs.course_uuid)
+        besucht_am, zuletzt = verlaeufe.get(kurs.id, (None, None))
         eintraege.append(
             KursEintrag(
                 course_id=course_id,
                 course_uuid=kurs.course_uuid,
                 titel=kurs.name,
-                gruppen=gruppen,
+                beschreibung=kurs.description or "",
+                bild=kurs.thumbnail_image or None,
                 org_id=int(kurs.org_id),
+                org_uuid=org_uuid,
+                sichtbarkeit=sichten.get(kurs.id),
+                leitet=kurs.course_uuid in geleitet,
+                besucht_am=besucht_am,
+                zuletzt=zuletzt,
+                hat_uebungen=kurs.id in mit_uebungen,
+                gruppen=gruppen.get(kurs.id, []),
             )
         )
     return eintraege
@@ -804,19 +987,29 @@ async def kurse_der_person(
 async def verwaltbare_kurse(db: AsyncSession, user: Person) -> list[VerwaltbarerKurs]:
     """Courses the administration offers for a new group, by the rights check of ``gruppe_anlegen``.
 
-    Same candidates as ``kurse_der_person`` but without the course page's check: a Kursleiter may add a
-    group to a private course she cannot open. Only providers the person belongs to, also for Root."""
+    Learning courses that are published or assigned to one of the person's groups, without the course page's
+    check: a Kursleiter may add a group to a private course she cannot open. Only providers the person
+    belongs to, also for Root; where she has no role, only the courses she leads."""
     user_id = user.id
-    org_ids: set[int] = set()
+    bereiche: dict[int, Bereich] = {}
     for org_id in await _anbieter_ids(db, user_id):
         try:
-            await _darf_verwalten(db, user_id, org_id)
-        except (Verweigert, HTTPException):  # no role, or this provider's sign-in rule: only its courses drop out
+            bereiche[org_id] = await verwaltungsbereich(db, user_id, org_id)
+        except (Verweigert, HTTPException):  # no right, or this provider's sign-in rule: only its courses drop out
             continue
-        org_ids.add(org_id)
+    in_gruppen = list(await _gruppen_je_kurs(db, user_id, set(bereiche)))
+    kurse = (
+        await db.execute(
+            select(Course)
+            .where(Course.org_id.in_(set(bereiche)))
+            .where(Course.published.is_(True) | Course.id.in_(in_gruppen))
+            .order_by(Course.name, Course.id)
+        )
+    ).scalars().all()
     return [
         VerwaltbarerKurs(course_uuid=kurs.course_uuid, titel=kurs.name, org_id=int(kurs.org_id))
-        for _, kurs, _ in await _kurs_kandidaten(db, user_id, org_ids)
+        for kurs in kurse
+        if bereiche[kurs.org_id].umfasst(kurs.course_uuid) and kennung_oder_nichts(kurs.course_uuid) is not None
     ]
 
 

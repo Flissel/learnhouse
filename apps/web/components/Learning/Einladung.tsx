@@ -36,7 +36,7 @@ const alertClass = 'rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 tex
 function einladungsText(info: EinladungInfo): string {
   const anbieter = info.anbieter || 'diesen Anbieter'
   if (info.art === 'admin') return `Sie sind als Admin für ${anbieter} eingeladen.`
-  if (info.art === 'kursleiter') return `Sie sind als Kursleiter für ${anbieter} eingeladen.`
+  if (info.art === 'kursleiter') return `Sie sind als Kursleiter (Anbieter) für ${anbieter} eingeladen.`
   if (info.kurs) return `Sie sind zum Kurs „${info.kurs}“ bei ${anbieter} eingeladen.`
   return `Sie sind zu ${anbieter} eingeladen.`
 }

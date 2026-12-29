@@ -1,6 +1,5 @@
 from datetime import datetime
 from typing import List, Optional
-from uuid import uuid4
 from sqlmodel import select, func, delete as sql_delete
 from sqlmodel.ext.asyncio.session import AsyncSession
 from src.db.courses.chapter_activities import ChapterActivity
@@ -11,11 +10,13 @@ from src.db.trail_runs import TrailRun, TrailRunRead
 from src.db.trail_steps import TrailStep
 from src.db.trails import Trail, TrailCreate, TrailRead
 from src.db.users import AnonymousUser, PublicUser
+from src.services.courses.activities.activities import verlange_lektion
 from src.services.courses.certifications import (
     check_course_completion_and_create_certificate,
     is_course_fully_completed,
     sync_trailrun_status,
 )
+from src.services.learning.besuch import besuch_beginnen, durchlauf_von, spur_anlegen
 from src.services.analytics.analytics import track
 from src.services.analytics import events as analytics_events
 from src.services.audit.audit import record_audit_event
@@ -113,30 +114,19 @@ async def create_user_trail(
             detail="Anonymous users cannot access this endpoint",
         )
 
-    statement = select(Trail).where(
-        Trail.org_id == trail_object.org_id, Trail.user_id == user.id
-    )
-    trail = (await db_session.execute(statement)).scalars().first()
-
-    if trail:
+    # Always the signed-in person's own trail, whatever user_id the body names:
+    # there is only one per person and provider.
+    if not await spur_anlegen(db_session, user.id, trail_object.org_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Trail already exists",
         )
-
-    trail = Trail.model_validate(trail_object)
-
-    trail.creation_date = str(datetime.now())
-    trail.update_date = str(datetime.now())
-    trail.org_id = trail_object.org_id
-    trail.trail_uuid = str(f"trail_{uuid4()}")
-
-    # create trail
-    db_session.add(trail)
     await db_session.commit()
-    await db_session.refresh(trail)
 
-    return trail
+    statement = select(Trail).where(
+        Trail.org_id == trail_object.org_id, Trail.user_id == user.id
+    )
+    return (await db_session.execute(statement)).scalars().one()
 
 
 async def get_user_trails(
@@ -175,16 +165,11 @@ async def check_trail_presence(
     trail = (await db_session.execute(statement)).scalars().first()
 
     if not trail:
-        trail = await create_user_trail(
-            request,
-            user,
-            TrailCreate(
-                org_id=org_id,
-                user_id=user.id,
-            ),
-            db_session,
-        )
-        return trail
+        # Pages ask for the trail several times at once: whoever comes second
+        # finds the one just created.
+        await spur_anlegen(db_session, user_id, org_id)
+        await db_session.commit()
+        trail = (await db_session.execute(statement)).scalars().one()
 
     return trail
 
@@ -245,6 +230,9 @@ async def add_activity_to_trail(
     await check_resource_access(
         request, db_session, user, course.course_uuid, AccessAction.READ
     )
+    # A completed step counts towards the certificate, so a lesson the person may
+    # not open cannot be reported as done. Steps reported before the lock stay.
+    await verlange_lektion(request, activity, course, user, db_session)
 
     trail = await check_trail_presence(
         org_id=course.org_id,
@@ -254,23 +242,9 @@ async def add_activity_to_trail(
         db_session=db_session,
     )
 
-    statement = select(TrailRun).where(
-        TrailRun.trail_id == trail.id, TrailRun.course_id == course.id, TrailRun.user_id == user.id
-    )
-    trailrun = (await db_session.execute(statement)).scalars().first()
-
-    if not trailrun:
-        trailrun = TrailRun(
-            trail_id=trail.id if trail.id is not None else 0,
-            course_id=course.id if course.id is not None else 0,
-            org_id=course.org_id,
-            user_id=user.id,
-            creation_date=str(datetime.now()),
-            update_date=str(datetime.now()),
-        )
-        db_session.add(trailrun)
-        await db_session.commit()
-        await db_session.refresh(trailrun)
+    await besuch_beginnen(db_session, user.id, course)
+    await db_session.commit()
+    trailrun = await durchlauf_von(db_session, user.id, course.id)
 
     statement = select(TrailStep).where(
         TrailStep.trailrun_id == trailrun.id, TrailStep.activity_id == activity.id, TrailStep.user_id == user.id
@@ -474,44 +448,17 @@ async def add_course_to_trail(
         request, db_session, user, course.course_uuid, AccessAction.READ
     )
 
-    # check if run already exists
-    statement = select(TrailRun).where(
-        TrailRun.course_id == course.id, TrailRun.user_id == user.id
-    )
-    trailrun = (await db_session.execute(statement)).scalars().first()
-
-    if trailrun:
+    # Creates the trail at the course's provider if the person has none there yet
+    if not await besuch_beginnen(db_session, user.id, course):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="TrailRun already exists"
         )
+    await db_session.commit()
 
     statement = select(Trail).where(
         Trail.org_id == course.org_id, Trail.user_id == user.id
     )
-    trail = (await db_session.execute(statement)).scalars().first()
-
-    if not trail:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Trail not found"
-        )
-
-    statement = select(TrailRun).where(
-        TrailRun.trail_id == trail.id, TrailRun.course_id == course.id, TrailRun.user_id == user.id
-    )
-    trail_run = (await db_session.execute(statement)).scalars().first()
-
-    if not trail_run:
-        trail_run = TrailRun(
-            trail_id=trail.id if trail.id is not None else 0,
-            course_id=course.id if course.id is not None else 0,
-            org_id=course.org_id,
-            user_id=user.id,
-            creation_date=str(datetime.now()),
-            update_date=str(datetime.now()),
-        )
-        db_session.add(trail_run)
-        await db_session.commit()
-        await db_session.refresh(trail_run)
+    trail = (await db_session.execute(statement)).scalars().one()
 
     # Track course enrollment
     await track(

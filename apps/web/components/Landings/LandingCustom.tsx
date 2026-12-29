@@ -2,10 +2,6 @@
 
 import React from 'react'
 import { LandingSection } from '@components/Dashboard/Pages/Org/OrgEditLanding/landing_types'
-import { useQuery } from '@tanstack/react-query'
-import { queryKeys } from '@/lib/query/keys'
-import { getOrgCourses } from '@services/courses/courses'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
 import CourseThumbnailLanding from '@components/Objects/Thumbnails/CourseThumbnailLanding'
 import UserAvatar from '@components/Objects/UserAvatar'
 import { useTranslation } from 'react-i18next'
@@ -16,20 +12,14 @@ interface LandingCustomProps {
     enabled: boolean
   }
   orgslug: string
+  /** The courses the visitor may open; undefined while they load. */
+  courses?: React.ComponentProps<typeof CourseThumbnailLanding>['course'][]
+  /** Stands in place of the courses when they could not be loaded. */
+  coursesError?: React.ReactNode
 }
 
-function LandingCustom({ landing, orgslug }: LandingCustomProps) {
+function LandingCustom({ landing, orgslug, courses: allCourses, coursesError }: LandingCustomProps) {
   const { t } = useTranslation()
-  const session = useLHSession() as any
-  const access_token = session?.data?.tokens?.access_token
-
-  // Fetch all courses for the organization
-  const { data: allCourses } = useQuery({
-    queryKey: queryKeys.courses.list(orgslug),
-    queryFn: () => getOrgCourses(orgslug, null, access_token),
-    enabled: !!orgslug,
-    staleTime: 60_000,
-  })
 
   const renderSection = (section: LandingSection) => {
     switch (section.type) {
@@ -219,7 +209,7 @@ function LandingCustom({ landing, orgslug }: LandingCustomProps) {
               className="py-16 mx-2 sm:mx-4 lg:mx-16 w-full"
             >
               <h2 className="text-2xl md:text-3xl font-bold text-start mb-6 text-gray-900">{section.title}</h2>
-              <div className="text-center py-6 text-gray-500">{t('courses.loading_courses')}</div>
+              {coursesError ?? <div className="text-center py-6 text-gray-500">{t('courses.loading_courses')}</div>}
             </div>
           )
         }

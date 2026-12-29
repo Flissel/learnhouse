@@ -41,6 +41,23 @@ from src.services.courses.certifications import (
     create_certificate_user,
 )
 from src.services.email.utils import get_base_url_from_request
+from src.services.demo.guards import demo_org_ids
+from src.services.learning.austritt import (
+    anbieter_sperren,
+    entfernen_erlauben,
+    letzter_admin,
+    mitgliedschaft_beenden,
+)
+from src.services.learning.besuch import besuch_beginnen, durchlauf_von
+from src.services.learning.sichtbarkeit import SICHT_BESTIMMTE, sicht_setzen
+from src.security.superadmin import is_user_superadmin
+from src.services.roles.grants import (
+    highest_role_id,
+    note_demotion,
+    require_creator_may,
+    require_may_assign_role,
+    require_may_change_account,
+)
 from src.services.orgs.join_notifications import notify_user_joined_org
 from src.services.analytics.analytics import track
 from src.services.analytics import events as analytics_events
@@ -103,7 +120,7 @@ async def _get_user_in_org(user_id: int, org_id: int, db_session: AsyncSession) 
             (UserOrganization.user_id == User.id) & (UserOrganization.org_id == org_id),
         )
         .where(User.id == user_id)
-    )).scalar_one_or_none()
+    )).scalars().first()  # nothing limits a person to one membership
 
     if result is None:
         # Distinguish "user not found" from "not a member" for a better error
@@ -130,41 +147,51 @@ def _role_priority(role_id: int) -> int:
     return _ROLE_PRIORITY.get(role_id, _DEFAULT_ROLE_PRIORITY)
 
 
-async def _check_token_can_impersonate(
-    user: User,
-    org_id: int,
+async def _check_token_reaches_account(
+    token_user: APITokenUser,
+    user_id: int,
     db_session: AsyncSession,
+    action: str = "action_update",
 ) -> None:
-    """Refuse to mint a session for a privileged account.
+    """Refuse to sign in as this user, to change what they sign in with, or to erase the account.
 
-    Same reasoning as :func:`_check_token_can_assign_role`: elevated authority
-    only comes from an interactive admin flow, so a leaked token cannot borrow
-    an org Admin/Maintainer's — or a platform superadmin's — session and inherit
-    every check that trusts it.
+    Each of these is taking the account over. Same reasoning as
+    :func:`_check_token_can_assign_role`: elevated authority only comes from an
+    interactive admin flow, so a leaked token cannot borrow an org Admin's or
+    Maintainer's — or a platform superadmin's — session and inherit every check
+    that trusts it. The account is shared by all organizations of the person and
+    the token speaks for one, so members of others are out of reach; having
+    visited the shared demo does not count. What holds for the creator in
+    person holds as well: who is not an admin needs the ``users`` right to
+    ``action``, which making a token does not take.
     """
-    if user.is_superadmin:
+    memberships = (await db_session.execute(
+        select(UserOrganization.org_id, UserOrganization.role_id).where(UserOrganization.user_id == user_id)
+    )).all()
+    demo = await demo_org_ids(db_session)
+    if (
+        await is_user_superadmin(user_id, db_session)
+        or any(
+            role_id in {ADMIN_ROLE_ID, MAINTAINER_ROLE_ID} if org_id == token_user.org_id else org_id not in demo
+            for org_id, role_id in memberships
+        )
+    ):
         raise HTTPException(
             status_code=403,
-            detail="API tokens cannot issue tokens for superadmin accounts",
+            detail=(
+                "API tokens cannot act for superadmin, Admin or Maintainer accounts, "
+                "or for members of other organizations"
+            ),
         )
-
-    membership = (await db_session.execute(
-        select(UserOrganization).where(
-            UserOrganization.user_id == user.id,
-            UserOrganization.org_id == org_id,
-        )
-    )).scalars().first()
-    if membership is not None and membership.role_id in {ADMIN_ROLE_ID, MAINTAINER_ROLE_ID}:
-        raise HTTPException(
-            status_code=403,
-            detail="API tokens cannot issue tokens for Admin or Maintainer accounts",
-        )
+    await require_creator_may(db_session, token_user, "users", action)
+    await require_may_change_account(db_session, token_user.created_by_user_id, user_id, by_token=True)
 
 
 async def _check_token_can_assign_role(
     token_user: APITokenUser,
     role: Role,
     db_session: AsyncSession,
+    current_role_id: Optional[int] = None,
 ) -> None:
     """Defense-in-depth guard for role assignment via API tokens.
 
@@ -175,6 +202,11 @@ async def _check_token_can_assign_role(
     Layer 2 — The token's creator must still be a member of the org and must
     hold privilege at least as high as the role being granted. Stops a
     demoted/removed user's still-valid token from being used to escalate.
+
+    Layer 1 — What holds for the creator in person holds for the token too: they
+    may add members or change them at all, only an admin's token demotes an admin
+    (``current_role_id``, None for a new member), and no token grants more rights
+    than its creator has.
     """
     if role.id in {ADMIN_ROLE_ID, MAINTAINER_ROLE_ID}:
         raise HTTPException(
@@ -199,6 +231,12 @@ async def _check_token_can_assign_role(
             detail="Token cannot grant a role with higher privilege than its creator",
         )
 
+    action = "action_create" if current_role_id is None else "action_update"
+    await require_creator_may(db_session, token_user, "users", action, maintainers=True)
+    await require_may_assign_role(
+        db_session, token_user.created_by_user_id, token_user.org_id, role, current_role_id
+    )
+
 
 # -- Auth Token endpoints -----------------------------------------------------
 
@@ -210,9 +248,9 @@ async def issue_user_token(
 ) -> dict:
     """Issue a JWT access token on behalf of a user in the token's org.
 
-    Refuses privileged targets: without that, any token — whatever its rights —
-    could mint a full session for the org's administrator and inherit every
-    permission the token itself was never granted.
+    Refuses privileged targets and members of other organizations: without
+    that, any token — whatever its rights — could mint a full session for an
+    administrator and inherit every permission the token itself was never granted.
 
     Deliberately not gated on a ``users`` rights bucket: tokens are issued with
     content buckets only (courses, activities, usergroups, …), so requiring one
@@ -222,7 +260,7 @@ async def issue_user_token(
 
     user = await _get_user_in_org(user_id, token_user.org_id, db_session)
 
-    await _check_token_can_impersonate(user, token_user.org_id, db_session)
+    await _check_token_reaches_account(token_user, user_id, db_session)
 
     # Issue a short-lived token (1 hour) for headless use — shorter than the
     # default 8-hour session token to limit blast radius if leaked.
@@ -289,6 +327,13 @@ async def check_course_access(
 # -- Enrollment endpoints -----------------------------------------------------
 
 
+async def _ensure_trail_run(user_id: int, course: Course, db_session: AsyncSession) -> TrailRun:
+    """The user's run in the course; a concurrent request may just have created it."""
+    await besuch_beginnen(db_session, user_id, course)
+    await db_session.commit()
+    return await durchlauf_von(db_session, user_id, course.id)
+
+
 async def enroll_user(
     request: Request,
     token_user: APITokenUser,
@@ -309,44 +354,13 @@ async def enroll_user(
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
 
-    # Ensure trail exists
+    if not await besuch_beginnen(db_session, user_id, course):
+        raise HTTPException(status_code=400, detail="User is already enrolled in this course")
+    await db_session.commit()
+
     trail = (await db_session.execute(
         select(Trail).where(Trail.org_id == token_user.org_id, Trail.user_id == user_id)
-    )).scalars().first()
-    if not trail:
-        trail = Trail(
-            org_id=token_user.org_id,
-            user_id=user_id,
-            trail_uuid=f"trail_{uuid4()}",
-            creation_date=str(datetime.now()),
-            update_date=str(datetime.now()),
-        )
-        db_session.add(trail)
-        await db_session.commit()
-        await db_session.refresh(trail)
-
-    # Check for existing enrollment
-    existing = (await db_session.execute(
-        select(TrailRun).where(
-            TrailRun.course_id == course.id,
-            TrailRun.user_id == user_id,
-            TrailRun.org_id == token_user.org_id,
-        )
-    )).scalars().first()
-    if existing:
-        raise HTTPException(status_code=400, detail="User is already enrolled in this course")
-
-    trail_run = TrailRun(
-        trail_id=trail.id if trail.id is not None else 0,
-        course_id=course.id if course.id is not None else 0,
-        org_id=token_user.org_id,
-        user_id=user_id,
-        creation_date=str(datetime.now()),
-        update_date=str(datetime.now()),
-    )
-    db_session.add(trail_run)
-    await db_session.commit()
-    await db_session.refresh(trail_run)
+    )).scalars().one()
 
     await track(
         event_name=analytics_events.COURSE_ENROLLED,
@@ -380,13 +394,7 @@ async def unenroll_user(
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
 
-    trail_run = (await db_session.execute(
-        select(TrailRun).where(
-            TrailRun.course_id == course.id,
-            TrailRun.user_id == user_id,
-            TrailRun.org_id == token_user.org_id,
-        )
-    )).scalars().first()
+    trail_run = await durchlauf_von(db_session, user_id, course.id, TrailRun.org_id == token_user.org_id)
     if not trail_run:
         raise HTTPException(status_code=404, detail="Enrollment not found")
 
@@ -502,42 +510,7 @@ async def complete_activity(
     if not course or course.org_id != token_user.org_id:
         raise HTTPException(status_code=404, detail="Activity not found")
 
-    # Ensure trail exists
-    trail = (await db_session.execute(
-        select(Trail).where(Trail.org_id == token_user.org_id, Trail.user_id == user_id)
-    )).scalars().first()
-    if not trail:
-        trail = Trail(
-            org_id=token_user.org_id,
-            user_id=user_id,
-            trail_uuid=f"trail_{uuid4()}",
-            creation_date=str(datetime.now()),
-            update_date=str(datetime.now()),
-        )
-        db_session.add(trail)
-        await db_session.commit()
-        await db_session.refresh(trail)
-
-    # Ensure trail run exists
-    trailrun = (await db_session.execute(
-        select(TrailRun).where(
-            TrailRun.trail_id == trail.id,
-            TrailRun.course_id == course.id,
-            TrailRun.user_id == user_id,
-        )
-    )).scalars().first()
-    if not trailrun:
-        trailrun = TrailRun(
-            trail_id=trail.id if trail.id is not None else 0,
-            course_id=course.id if course.id is not None else 0,
-            org_id=course.org_id,
-            user_id=user_id,
-            creation_date=str(datetime.now()),
-            update_date=str(datetime.now()),
-        )
-        db_session.add(trailrun)
-        await db_session.commit()
-        await db_session.refresh(trailrun)
+    trailrun = await _ensure_trail_run(user_id, course, db_session)
 
     # Check for existing step
     existing_step = (await db_session.execute(
@@ -554,7 +527,7 @@ async def complete_activity(
             trailrun_id=trailrun.id if trailrun.id is not None else 0,
             activity_id=activity.id if activity.id is not None else 0,
             course_id=course.id if course.id is not None else 0,
-            trail_id=trail.id if trail.id is not None else 0,
+            trail_id=trailrun.trail_id,
             org_id=course.org_id,
             complete=True,
             teacher_verified=False,
@@ -674,42 +647,7 @@ async def complete_course(
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
 
-    # Ensure trail exists
-    trail = (await db_session.execute(
-        select(Trail).where(Trail.org_id == token_user.org_id, Trail.user_id == user_id)
-    )).scalars().first()
-    if not trail:
-        trail = Trail(
-            org_id=token_user.org_id,
-            user_id=user_id,
-            trail_uuid=f"trail_{uuid4()}",
-            creation_date=str(datetime.now()),
-            update_date=str(datetime.now()),
-        )
-        db_session.add(trail)
-        await db_session.commit()
-        await db_session.refresh(trail)
-
-    # Ensure trail run exists
-    trailrun = (await db_session.execute(
-        select(TrailRun).where(
-            TrailRun.trail_id == trail.id,
-            TrailRun.course_id == course.id,
-            TrailRun.user_id == user_id,
-        )
-    )).scalars().first()
-    if not trailrun:
-        trailrun = TrailRun(
-            trail_id=trail.id if trail.id is not None else 0,
-            course_id=course.id if course.id is not None else 0,
-            org_id=course.org_id,
-            user_id=user_id,
-            creation_date=str(datetime.now()),
-            update_date=str(datetime.now()),
-        )
-        db_session.add(trailrun)
-        await db_session.commit()
-        await db_session.refresh(trailrun)
+    trailrun = await _ensure_trail_run(user_id, course, db_session)
 
     # Get all activities in the course
     chapter_activities = (await db_session.execute(
@@ -737,7 +675,7 @@ async def complete_course(
                 trailrun_id=trailrun.id if trailrun.id is not None else 0,
                 activity_id=activity_id,
                 course_id=course.id if course.id is not None else 0,
-                trail_id=trail.id if trail.id is not None else 0,
+                trail_id=trailrun.trail_id,
                 org_id=course.org_id,
                 complete=True,
                 teacher_verified=False,
@@ -1050,7 +988,7 @@ async def provision_user(
     db_session: AsyncSession,
     extra_metadata: Optional[dict] = None,
 ) -> UserRead:
-    """Create a user and attach them to the token's org in one call.
+    """Create a user in the token's org. An existing account is refused, whoever it belongs to.
 
     Designed for SSO/JIT provisioning — email is auto-verified and the user
     bypasses the normal email-verification flow.
@@ -1087,13 +1025,18 @@ async def provision_user(
         await check_admin_seat_limit(token_user.org_id, db_session)
 
     now = datetime.now()
+    password_hash = security_hash_password(password) if password else ""
 
-    existing_user = (await db_session.execute(select(User).where(User.email == email))).scalars().first()
+    # The slow checks are done. Until the commit nobody else changes who is a member here, so the
+    # creator still has the role that lets the token assign this one.
+    await anbieter_sperren(db_session, token_user.org_id)
+    await _check_token_can_assign_role(token_user, role, db_session)
+
+    # Whatever capitals either address is written in, it is one mailbox
+    existing_user = (await db_session.execute(
+        select(User).where(func.lower(User.email) == func.lower(email))
+    )).scalars().first()
     if existing_user:
-        # Email matches an existing account — treat this as "attach to org"
-        # rather than "create new user". Previously this raised 400 and left
-        # any user that had been created in a prior aborted call as an orphan
-        # (in the users table but with no UserOrganization row).
         existing_membership = (await db_session.execute(
             select(UserOrganization).where(
                 UserOrganization.user_id == existing_user.id,
@@ -1106,44 +1049,12 @@ async def provision_user(
                 detail="Email already exists in this organization",
             )
 
-        membership = UserOrganization(
-            user_id=existing_user.id if existing_user.id else 0,
-            org_id=token_user.org_id,
-            role_id=role_id,
-            creation_date=str(now),
-            update_date=str(now),
+        # Never attach the account: within the org the token reaches its sessions, its email and
+        # its erasure, and its owner has not been asked. An invitation asks them.
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists. Invite the person to the organization instead.",
         )
-        db_session.add(membership)
-        await db_session.commit()
-
-        await increase_feature_usage("members", token_user.org_id, db_session)
-
-        await track(
-            event_name=analytics_events.USER_SIGNED_UP,
-            org_id=token_user.org_id,
-            user_id=existing_user.id if existing_user.id else 0,
-            properties={"signup_method": "admin_api_attach"},
-        )
-        await dispatch_webhooks(
-            event_name=analytics_events.USER_SIGNED_UP,
-            org_id=token_user.org_id,
-            data={
-                "user": {
-                    "user_uuid": existing_user.user_uuid,
-                    "email": existing_user.email,
-                    "username": existing_user.username,
-                    "first_name": existing_user.first_name,
-                    "last_name": existing_user.last_name,
-                },
-                "signup_method": "admin_api_attach",
-            },
-        )
-
-        await notify_user_joined_org(
-            request, db_session, existing_user, token_user.org_id
-        )
-
-        return UserRead.model_validate(existing_user)
 
     if (await db_session.execute(select(User).where(User.username == username))).scalars().first():
         raise HTTPException(status_code=400, detail="Username already exists")
@@ -1153,7 +1064,7 @@ async def provision_user(
         email=email,
         first_name=first_name,
         last_name=last_name,
-        password=security_hash_password(password) if password else "",
+        password=password_hash,
         user_uuid=f"user_{uuid4()}",
         email_verified=True,
         email_verified_at=now.isoformat(),
@@ -1163,8 +1074,7 @@ async def provision_user(
         extra_metadata=extra_metadata,
     )
     db_session.add(user)
-    await db_session.commit()
-    await db_session.refresh(user)
+    await db_session.flush()
 
     membership = UserOrganization(
         user_id=user.id if user.id else 0,
@@ -1211,8 +1121,10 @@ async def remove_user_from_org_admin(
     user_id: int,
     db_session: AsyncSession,
 ) -> dict:
-    """Remove a user's org membership (scope: membership only)."""
+    """Remove a user's org membership with its group places and course authorships; the account stays."""
 
+    await anbieter_sperren(db_session, token_user.org_id)
+    await require_creator_may(db_session, token_user, "users", "action_delete", maintainers=True)
     await _get_user_in_org(user_id, token_user.org_id, db_session)
 
     membership = (await db_session.execute(
@@ -1224,19 +1136,15 @@ async def remove_user_from_org_admin(
     if not membership:
         raise HTTPException(status_code=404, detail="User not in org")
 
-    admin_memberships = (await db_session.execute(
-        select(UserOrganization).where(
-            UserOrganization.org_id == token_user.org_id,
-            UserOrganization.role_id == ADMIN_ROLE_ID,
-        )
-    )).scalars().all()
-    if len(admin_memberships) == 1 and admin_memberships[0].user_id == user_id:
+    if await letzter_admin(db_session, token_user.org_id, [user_id]):
         raise HTTPException(
             status_code=400,
             detail="Cannot remove the last admin of the organization",
         )
 
-    await db_session.delete(membership)
+    akteur_id = token_user.created_by_user_id
+    await entfernen_erlauben(db_session, akteur_id, token_user.org_id, [user_id])
+    await mitgliedschaft_beenden(db_session, user_id, token_user.org_id, akteur_id=akteur_id, entfernt=True)
     await db_session.commit()
 
     try:
@@ -1336,7 +1244,7 @@ async def issue_magic_link(
     # magic-link route a way around the impersonation rules rather than a
     # variation on them. A token that may not mint a session for an Admin,
     # Maintainer or superadmin directly must not be able to mail itself one.
-    await _check_token_can_impersonate(user, token_user.org_id, db_session)
+    await _check_token_reaches_account(token_user, user_id, db_session)
 
     safe_redirect = _validate_magic_link_redirect(redirect_to)
 
@@ -1479,7 +1387,7 @@ async def bulk_enroll_users(
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
 
-    # Pre-fetch memberships, existing enrollments, and trails in 3 queries total
+    # Pre-fetch memberships and existing enrollments
     member_ids = set(
         (await db_session.execute(
             select(UserOrganization.user_id).where(
@@ -1514,49 +1422,19 @@ async def bulk_enroll_users(
     if not to_enroll:
         return {"enrolled": enrolled, "already_enrolled": already_enrolled, "skipped": skipped}
 
-    now = datetime.now()
-    trails_by_user: dict[int, Trail] = {
-        t.user_id: t
-        for t in (await db_session.execute(
-            select(Trail).where(
-                Trail.org_id == token_user.org_id,
-                Trail.user_id.in_(to_enroll),
-            )
-        )).scalars().all()
-    }
-
-    # Create missing trails in one flush
-    new_trails = []
-    for user_id in to_enroll:
-        if user_id not in trails_by_user:
-            t = Trail(
-                org_id=token_user.org_id,
-                user_id=user_id,
-                trail_uuid=f"trail_{uuid4()}",
-                creation_date=str(now),
-                update_date=str(now),
-            )
-            new_trails.append(t)
-            db_session.add(t)
-    if new_trails:
-        await db_session.flush()
-        for t in new_trails:
-            trails_by_user[t.user_id] = t
-
-    # Batch-insert all trail runs
-    for user_id in to_enroll:
-        trail = trails_by_user[user_id]
-        db_session.add(TrailRun(
-            trail_id=trail.id if trail.id is not None else 0,
-            course_id=course.id if course.id is not None else 0,
-            org_id=token_user.org_id,
-            user_id=user_id,
-            creation_date=str(now),
-            update_date=str(now),
-        ))
-        enrolled.append(user_id)
-
+    # In a fixed order: of two overlapping batches one waits for the other instead of both.
+    new_ids = set()
+    for user_id in sorted(set(to_enroll)):
+        if await besuch_beginnen(db_session, user_id, course):
+            new_ids.add(user_id)
     await db_session.commit()
+
+    for user_id in to_enroll:
+        if user_id in new_ids:
+            new_ids.remove(user_id)
+            enrolled.append(user_id)
+        else:
+            already_enrolled.append(user_id)
 
     for user_id in enrolled:
         await track(
@@ -1648,13 +1526,7 @@ async def reset_user_progress(
         await db_session.delete(step)
         deleted += 1
 
-    trail_run = (await db_session.execute(
-        select(TrailRun).where(
-            TrailRun.course_id == course.id,
-            TrailRun.user_id == user_id,
-            TrailRun.org_id == token_user.org_id,
-        )
-    )).scalars().first()
+    trail_run = await durchlauf_von(db_session, user_id, course.id, TrailRun.org_id == token_user.org_id)
     if trail_run:
         from src.db.trail_runs import StatusEnum
         trail_run.status = StatusEnum.STATUS_IN_PROGRESS
@@ -1794,6 +1666,7 @@ async def add_usergroup_member(
 ) -> dict:
     """Add a user to a user group. User and group must both be in the token's org."""
 
+    await require_creator_may(db_session, token_user, "usergroups", "action_create")
     await _get_user_in_org(user_id, token_user.org_id, db_session)
     group = await _get_usergroup_in_org(usergroup_uuid, token_user.org_id, db_session)
 
@@ -1842,6 +1715,7 @@ async def remove_usergroup_member(
 ) -> dict:
     """Remove a user from a user group."""
 
+    await require_creator_may(db_session, token_user, "usergroups", "action_delete")
     await _get_user_in_org(user_id, token_user.org_id, db_session)
     group = await _get_usergroup_in_org(usergroup_uuid, token_user.org_id, db_session)
 
@@ -1945,7 +1819,11 @@ async def update_user_profile(
 ) -> UserRead:
     """Update a user's profile fields. Org-scoped — user must be a member."""
 
+    await require_creator_may(db_session, token_user, "users", "action_update", maintainers=True)
     user = await _get_user_in_org(user_id, token_user.org_id, db_session)
+
+    if any(updates.get(field) not in (None, getattr(user, field)) for field in ("email", "username")):
+        await _check_token_reaches_account(token_user, user_id, db_session)
 
     if "email" in updates and updates["email"] != user.email:
         existing = (await db_session.execute(
@@ -2015,43 +1893,39 @@ async def change_user_role(
     if role.org_id is not None and role.org_id != token_user.org_id:
         raise HTTPException(status_code=403, detail="Role does not belong to this organization")
 
-    membership = (await db_session.execute(
-        select(UserOrganization).where(
-            UserOrganization.user_id == user_id,
-            UserOrganization.org_id == token_user.org_id,
-        )
-    )).scalars().first()
-    if not membership:
-        raise HTTPException(status_code=404, detail="User not in org")
-
-    # Defense-in-depth: API tokens must never be able to mint Admin/Maintainer
-    # or grant a role above their creator's privilege — same guard enforced at
-    # provisioning time. Without this, a low-privilege token could escalate any
-    # member to org Admin via this endpoint.
-    await _check_token_can_assign_role(token_user, role, db_session)
-
-    if membership.role_id == ADMIN_ROLE_ID and new_role_id != ADMIN_ROLE_ID:
-        admin_count = len((await db_session.execute(
-            select(UserOrganization).where(
-                UserOrganization.org_id == token_user.org_id,
-                UserOrganization.role_id == ADMIN_ROLE_ID,
-            )
-        )).scalars().all())
-        if admin_count <= 1:
-            raise HTTPException(
-                status_code=400,
-                detail="Cannot demote the last admin of the organization",
-            )
-
     # Enforce the admin-seat cap when promoting into a dashboard-access role
     # (no-op for demotions and admin->admin swaps).
     await enforce_admin_seat_limit_for_role_change(
         token_user.org_id, user_id, role, db_session
     )
 
-    membership.role_id = new_role_id
-    membership.update_date = str(datetime.now())
-    db_session.add(membership)
+    await anbieter_sperren(db_session, token_user.org_id)
+    memberships = (await db_session.execute(
+        select(UserOrganization).where(
+            UserOrganization.user_id == user_id,
+            UserOrganization.org_id == token_user.org_id,
+        )
+    )).scalars().all()
+    if not memberships:
+        raise HTTPException(status_code=404, detail="User not in org")
+
+    # Defense-in-depth: API tokens must never be able to mint Admin/Maintainer
+    # or grant a role above their creator's privilege — same guard enforced at
+    # provisioning time. Without this, a low-privilege token could escalate any
+    # member to org Admin via this endpoint.
+    current_role_id = highest_role_id(memberships)
+    await _check_token_can_assign_role(token_user, role, db_session, current_role_id)
+
+    if new_role_id != ADMIN_ROLE_ID and await letzter_admin(db_session, token_user.org_id, [user_id]):
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot demote the last admin of the organization",
+        )
+
+    await note_demotion(db_session, user_id, token_user.org_id, memberships, role)
+    for membership in memberships:
+        membership.role_id = new_role_id
+        membership.update_date = str(datetime.now())
     await db_session.commit()
 
     try:
@@ -2082,6 +1956,8 @@ async def create_usergroup(
     db_session: AsyncSession,
 ) -> UserGroupRead:
     """Create a user group / cohort in the token's org."""
+
+    await require_creator_may(db_session, token_user, "usergroups", "action_create")
 
     # Enforce the usergroups plan limit on the API path too (it is disabled on
     # free and count-limited on higher tiers); previously this bypassed it.
@@ -2119,6 +1995,7 @@ async def delete_usergroup(
 ) -> dict:
     """Delete a user group and all its memberships + resource links."""
 
+    await require_creator_may(db_session, token_user, "usergroups", "action_delete")
     group = await _get_usergroup_in_org(usergroup_uuid, token_user.org_id, db_session)
 
     members = (await db_session.execute(
@@ -2212,8 +2089,9 @@ async def add_course_to_usergroup(
     course_uuid: str,
     db_session: AsyncSession,
 ) -> dict:
-    """Grant a cohort access to a course."""
+    """Grant a cohort access to a course, which restricts the course to its groups."""
 
+    await require_creator_may(db_session, token_user, "usergroups", "action_create")
     group = await _get_usergroup_in_org(usergroup_uuid, token_user.org_id, db_session)
 
     course = (await db_session.execute(
@@ -2234,6 +2112,7 @@ async def add_course_to_usergroup(
     if existing:
         raise HTTPException(status_code=400, detail="Course is already linked to this group")
 
+    await sicht_setzen(db_session, course.id, SICHT_BESTIMMTE, token_user.created_by_user_id or None)
     now = datetime.now()
     link = UserGroupResource(
         usergroup_id=group.id if group.id is not None else 0,
@@ -2269,6 +2148,7 @@ async def remove_course_from_usergroup(
 ) -> dict:
     """Revoke a cohort's access to a course."""
 
+    await require_creator_may(db_session, token_user, "usergroups", "action_delete")
     group = await _get_usergroup_in_org(usergroup_uuid, token_user.org_id, db_session)
 
     link = (await db_session.execute(
@@ -2445,14 +2325,14 @@ async def anonymize_user(
 
     Cross-org note: the ``User`` row is global (shared across all orgs the
     user belongs to), so scrubbing PII fields (email, name, avatar, bio,
-    details, profile) affects every org. API token cleanup is scoped to the
-    *caller's* org — tokens the user created in other orgs are NOT touched.
-    If the user also belongs to other orgs, the caller should coordinate a
-    purge in each org, or use a dedicated "global anonymize" flow (not
-    exposed here) that has platform-wide authority.
+    details, profile) affects every org. A user who also belongs to other orgs
+    is therefore refused until those memberships have ended, and so are admins,
+    maintainers and superadmins. API token cleanup is scoped to the *caller's*
+    org — tokens the user created in other orgs are NOT touched.
     """
 
     user = await _get_user_in_org(user_id, token_user.org_id, db_session)
+    await _check_token_reaches_account(token_user, user_id, db_session, "action_delete")
 
     placeholder_email = f"deleted-user-{user_id}@anonymized.local"
     placeholder_username = f"deleted_user_{user_id}"

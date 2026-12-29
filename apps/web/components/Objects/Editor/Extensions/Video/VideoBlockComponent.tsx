@@ -47,6 +47,7 @@ interface Organization {
 interface Course {
   courseStructure: {
     course_uuid: string
+    org_uuid?: string | null
   }
 }
 
@@ -254,7 +255,7 @@ function VideoBlockComponent(props: ExtendedNodeViewProps) {
   // Resolve ids preferring what was passed at configure() time (reliable on the
   // student page), falling back to the Org/Course contexts. This is what makes
   // the player actually render there (previously videoUrl went null).
-  const orgUuid = extension.options.orgUuid || org?.org_uuid
+  const orgUuid = extension.options.orgUuid || course?.courseStructure?.org_uuid || org?.org_uuid
   const courseUuid = extension.options.courseUuid || course?.courseStructure?.course_uuid
   const activityUuid = blockObject?.content?.activity_uuid || extension.options.activity?.activity_uuid
 

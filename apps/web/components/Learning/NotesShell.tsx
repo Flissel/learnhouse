@@ -6,7 +6,10 @@ import { useLHSession } from '@components/Contexts/LHSessionContext'
 import { getUriWithOrg } from '@services/config/config'
 import { listNotes, setNoteText, type NoteRead } from '@/services/learning/practice'
 import { courseHref, notesModel } from '@/lib/learning/notesModel'
-import { useCourses } from '@/hooks/queries/useCourses'
+import { useKursuebersicht, type UebersichtZustand } from '@/hooks/queries/useKursuebersicht'
+import { LERNBEREICH_AUS } from '@/services/learning/verwaltung'
+
+import { LadeFehler } from './KursZustaende'
 
 interface NotesShellProps {
   orgslug: string
@@ -17,42 +20,63 @@ const dateLabel = (iso: string): string => {
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', year: 'numeric' })
 }
 
-/** The person's notes: list by course on the left, the chosen note on the right. */
 export default function NotesShell({ orgslug }: NotesShellProps) {
   const session = useLHSession() as any
   const token = session?.data?.tokens?.access_token as string | undefined
-  const courses = useCourses(orgslug)
+  const { zustand, neuLaden } = useKursuebersicht({ halten: true })
   const [notes, setNotes] = useState<NoteRead[] | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [selectedId, setSelectedId] = useState<string | null>(null)
 
   useEffect(() => {
     let active = true
     listNotes(token)
       .then((reply) => { if (active) { setNotes(reply.notes); setError(null) } })
-      .catch((reason: Error) => { if (active) { setNotes([]); setError(reason.message) } })
+      // Notes on screen stay, one of them may be half written.
+      .catch((reason: Error) => { if (active) { setNotes((current) => current ?? []); setError(reason.message) } })
     return () => { active = false }
   }, [token])
-
-  const courseNames = useMemo(() => {
-    const names: Record<string, string> = {}
-    for (const course of Array.isArray(courses.data) ? courses.data : []) {
-      if (typeof course?.course_uuid === 'string' && typeof course?.name === 'string') {
-        names[course.course_uuid.replace(/^course_/, '')] = course.name
-      }
-    }
-    return names
-  }, [courses.data])
-
-  const model = useMemo(() => notesModel(notes ?? [], courseNames), [notes, courseNames])
-  const selected = useMemo(
-    () => (notes ?? []).find((note) => note.id === selectedId) ?? model.byCourse[0]?.notes[0] ?? null,
-    [notes, selectedId, model],
-  )
 
   function replace(changed: NoteRead) {
     setNotes((current) => (current ?? []).map((note) => (note.id === changed.id ? changed : note)))
   }
+
+  return (
+    <NotizenAnsicht
+      error={error} notes={notes} onNeuLaden={neuLaden} onSaved={replace} orgslug={orgslug} token={token} zustand={zustand}
+    />
+  )
+}
+
+interface NotizenAnsichtProps extends NotesShellProps {
+  token?: string
+  /** null while they load. */
+  notes: NoteRead[] | null
+  error: string | null
+  /** The course overview: it only gives the notes their course names. */
+  zustand: UebersichtZustand
+  onNeuLaden: () => void
+  onSaved: (note: NoteRead) => void
+}
+
+/** The person's notes: list by course on the left, the chosen note on the right. */
+export function NotizenAnsicht({ orgslug, token, notes, error, zustand, onNeuLaden, onSaved }: NotizenAnsichtProps) {
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const kurse = zustand.art === 'bereit' ? zustand.daten.kurse : null
+
+  const courseNames = useMemo(() => {
+    const names: Record<string, string> = {}
+    for (const kurs of kurse ?? []) names[kurs.course_uuid.replace(/^course_/, '')] = kurs.titel
+    return names
+  }, [kurse])
+
+  const model = useMemo(
+    () => notesModel(notes ?? [], courseNames, zustand.art === 'laden' ? 'Kurs wird geladen …' : undefined),
+    [notes, courseNames, zustand.art],
+  )
+  const selected = useMemo(
+    () => (notes ?? []).find((note) => note.id === selectedId) ?? model.byCourse[0]?.notes[0] ?? null,
+    [notes, selectedId, model],
+  )
 
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-[#F6F5F1] text-[#17191C]">
@@ -78,6 +102,9 @@ export default function NotesShell({ orgslug }: NotesShellProps) {
             Die Notizen sind gerade nicht erreichbar: {error}
           </div>
         ) : null}
+
+        {zustand.art === 'aus' ? <p className="text-sm text-zinc-600">{LERNBEREICH_AUS}</p> : null}
+        {zustand.art === 'fehler' && model.total > 0 ? <LadeFehler onNeuLaden={onNeuLaden} text={zustand.text} /> : null}
 
         {notes !== null && model.total === 0 && !error ? (
           <div className="rounded-2xl border border-dashed border-zinc-300 bg-white px-6 py-10 text-center">
@@ -116,7 +143,7 @@ export default function NotesShell({ orgslug }: NotesShellProps) {
               ))}
             </nav>
 
-            {selected ? <NoteDetail key={selected.id} note={selected} orgslug={orgslug} token={token} onSaved={replace} /> : null}
+            {selected ? <NoteDetail key={selected.id} note={selected} orgslug={orgslug} token={token} onSaved={onSaved} /> : null}
           </div>
         ) : null}
       </div>

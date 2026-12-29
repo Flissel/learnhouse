@@ -103,6 +103,23 @@ export function canManageOrgFromSession(session: any, orgId?: number): boolean {
     );
 }
 
+interface SessionWithRoles {
+    data?: { user?: { id?: number; is_superadmin?: boolean } | null; roles?: unknown } | null;
+}
+
+const ADMIN_ROLE_ID = 1;
+
+/**
+ * Admin of the org (role 1) or superadmin: who decides who leads a course and changes the org's
+ * scripts. Stricter than canManageOrg, since role 2 may update the org as well.
+ */
+export function isOrgAdminFromSession(session: SessionWithRoles | null | undefined, orgId?: number): boolean {
+    if (!orgId) return false;
+    if (session?.data?.user?.is_superadmin === true) return true;
+    const roles = session?.data?.roles;
+    return Array.isArray(roles) && roles.some((r: Role) => r?.org?.id === orgId && r?.role?.id === ADMIN_ROLE_ID);
+}
+
 function extractRightsFromRoles(userRoles: Role[], orgId: number): Rights | null {
     if (!userRoles || userRoles.length === 0) return null;
 

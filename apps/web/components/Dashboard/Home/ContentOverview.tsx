@@ -12,7 +12,7 @@ import {
 } from '@phosphor-icons/react'
 import { useTranslation } from 'react-i18next'
 import { useOrg } from '@components/Contexts/OrgContext'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import { apiFetch } from '@services/utils/ts/requests'
 import { getAPIUrl } from '@services/config/config'
 import { getCommunities } from '@services/communities/communities'
@@ -36,8 +36,9 @@ export default function ContentOverview() {
   }
 
   // Courses
+  const person = usePerson()
   const { data: coursesData, isLoading: coursesLoading } = useQuery({
-    queryKey: [...queryKeys.courses.list(orgslug), 'overview'],
+    queryKey: [...queryKeys.courses.list(orgslug), 'overview', person],
     queryFn: () => getOrgCourses(orgslug, null, token, true),
     enabled: !!token && !!orgslug,
     staleTime: 60_000,

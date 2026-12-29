@@ -73,6 +73,8 @@ class AssignmentRead(AssignmentBase):
     # build file-ref URLs without a second round-trip per request.
     course_uuid: Optional[str] = None
     activity_uuid: Optional[str] = None
+    # The provider of the course; only when a single assignment is read by its own UUID.
+    org_slug: Optional[str] = None
 
 
 class AssignmentUpdate(SQLModel):
@@ -180,6 +182,8 @@ class AssignmentTaskRead(AssignmentTaskBase):
 
     id: int
     assignment_task_uuid: str
+    # `contents` lacks solutions: saving it back would erase them.
+    answer_key_withheld: bool = False
     creation_date: str
     update_date: str
 

@@ -128,6 +128,12 @@ async def get_chapter(
         .where(ChapterActivity.chapter_id == chapter_id)
         .distinct(Activity.id) # type: ignore
     )
+    # Drafts only for those who may update the course, as in the course meta
+    may_update = await check_resource_access(
+        request, db_session, current_user, course.course_uuid, AccessAction.UPDATE, raise_on_deny=False
+    )
+    if not may_update.allowed:
+        statement = statement.where(Activity.published == True)
 
     activities = (await db_session.execute(statement)).scalars().all()
 

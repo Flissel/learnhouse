@@ -19,7 +19,7 @@ import { useOrg } from '@components/Contexts/OrgContext'
 import { Download, Copy } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { OrgUsageResponse, orgUsageFetcher } from '@services/orgs/usage'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import { deleteCourseFromBackend, cloneCourse } from '@services/courses/courses'
 import { exportCoursesBatch, downloadBlob, ExportStatus } from '@services/courses/transfer'
 import { exportToast } from '@components/Objects/StyledElements/Toast/ExportToast'
@@ -61,8 +61,9 @@ function CoursesHome(params: CourseProps) {
   const queryClient = useQueryClient()
 
   // TanStack Query for courses — cached on the client, instant on return visits
+  const person = usePerson()
   const { data: coursesData, isLoading: isCoursesLoading } = useQuery({
-    queryKey: queryKeys.courses.list(orgslug),
+    queryKey: queryKeys.courses.mitEntwuerfen(orgslug, 500, person),
     queryFn: async () => {
       const url = `${getAPIUrl()}courses/org_slug/${orgslug}/page/1/limit/500?include_unpublished=true`
       const res = await fetch(url, RequestBodyWithAuthHeader('GET', null, null, access_token))

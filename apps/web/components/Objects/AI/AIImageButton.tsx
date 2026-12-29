@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import { Sparkle } from '@phosphor-icons/react'
+import { useTranslation } from 'react-i18next'
 import AIImagePicker from './AIImagePicker'
 
 // Drop-in trigger for the shared AI image generator. Place next to an existing
@@ -21,9 +22,10 @@ const AIImageButton: React.FC<AIImageButtonProps> = ({
   onSelect,
   onSelectFile,
   className,
-  label = 'Generate with AI',
+  label,
   variant = 'button',
 }) => {
+  const { t } = useTranslation()
   const [open, setOpen] = useState(false)
 
   const base =
@@ -35,7 +37,7 @@ const AIImageButton: React.FC<AIImageButtonProps> = ({
     <>
       <button type="button" onClick={() => setOpen(true)} className={className || base}>
         <Sparkle weight="duotone" size={15} />
-        {label}
+        {label ?? t('courses.generate_with_ai', { defaultValue: 'Generate with AI' })}
       </button>
       {open && (
         <AIImagePicker

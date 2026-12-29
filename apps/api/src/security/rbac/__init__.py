@@ -49,8 +49,13 @@ from src.security.rbac.config import (
 
 # New unified RBAC system - Checker
 from src.security.rbac.resource_access import (
+    AUTHOR_AUTHORSHIPS,
     ResourceAccessChecker,
+    api_token_has_right,
     check_resource_access,
+    deny_if_only_open_to_all,
+    forget_access_answers,
+    preload_course_access,
 )
 
 # New unified RBAC system - FastAPI Dependencies
@@ -105,8 +110,12 @@ __all__ = [
     "get_resource_config",
     "get_resource_type",
     # Checker
+    "AUTHOR_AUTHORSHIPS",
     "ResourceAccessChecker",
+    "api_token_has_right",
     "check_resource_access",
+    "forget_access_answers",
+    "preload_course_access",
     # FastAPI Dependencies
     "require_resource_access",
     "require_read_access",

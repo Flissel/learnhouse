@@ -9,7 +9,7 @@ import pytest
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
 from sqlmodel import SQLModel, select
-from sqlalchemy import JSON
+from sqlalchemy import JSON, event
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.dialects.postgresql import JSONB
@@ -1218,77 +1218,36 @@ class TestProvisionUser:
         assert exc.value.status_code == 400
         assert "in this organization" in exc.value.detail
 
-    async def test_existing_user_in_other_org_is_attached(self, token_user, other_org, student_role, mock_request, db, mock_admin_side_effects):
-        # Seed a user that exists ONLY in another org → simulates the orphan case
-        # the original bug created. provision_user should attach them to the
-        # caller's org instead of failing.
-        foreign = User(
-            id=42,
-            username="foreign",
-            first_name="Foreign",
-            last_name="Person",
-            email="foreign@example.com",
-            password="hashed",
-            user_uuid="user_foreign",
+    @pytest.mark.parametrize("member_elsewhere", [True, False])
+    async def test_existing_account_is_not_taken_over(self, token_user, other_org, student_role, mock_request, db, mock_admin_side_effects, member_elsewhere):
+        # Attached to the org, the account would be within reach of the token:
+        # sessions, email, erasure. Its owner has to accept an invitation.
+        existing = User(
+            id=42, username="existing", first_name="Ex", last_name="Isting",
+            email="existing@example.com", password="hashed", user_uuid="user_existing",
         )
-        db.add(foreign)
+        db.add(existing)
         await db.commit()
-        db.add(UserOrganization(
-            user_id=foreign.id, org_id=other_org.id, role_id=4,
-            creation_date=str(datetime.now()), update_date=str(datetime.now()),
-        ))
-        await db.commit()
+        if member_elsewhere:
+            db.add(UserOrganization(
+                user_id=existing.id, org_id=other_org.id, role_id=4,
+                creation_date=str(datetime.now()), update_date=str(datetime.now()),
+            ))
+            await db.commit()
 
-        result = await provision_user(
-            token_user=token_user,
-            email="foreign@example.com",
-            username="ignored_username",
-            first_name="ignored", last_name="ignored",
-            password=None, role_id=4,
-            request=mock_request, db_session=db,
-        )
-        # Same underlying user, now linked to the caller's org
-        assert result.id == foreign.id
-        membership = (await db.execute(
-            select(UserOrganization).where(
-                UserOrganization.user_id == foreign.id,
-                UserOrganization.org_id == token_user.org_id,
+        with pytest.raises(HTTPException) as exc:
+            await provision_user(
+                token_user=token_user, email="existing@example.com", username="newname",
+                first_name="", last_name="", password=None, role_id=4,
+                request=mock_request, db_session=db,
             )
-        )).scalars().first()
-        assert membership is not None
-        assert membership.role_id == 4
-        mock_admin_side_effects["increase_feature_usage"].assert_called_once()
-
-    async def test_orphan_user_is_attached(self, token_user, student_role, mock_request, db, mock_admin_side_effects):
-        # An orphan user (in users table, no UserOrganization anywhere)
-        # — created by the pre-fix bug — should be recoverable by re-calling
-        # provision_user with the same email.
-        orphan = User(
-            id=99,
-            username="orphan",
-            first_name="Orph", last_name="An",
-            email="orphan@example.com",
-            password="hashed",
-            user_uuid="user_orphan",
-        )
-        db.add(orphan)
-        await db.commit()
-
-        result = await provision_user(
-            token_user=token_user,
-            email="orphan@example.com",
-            username="newname",
-            first_name="", last_name="", password=None, role_id=4,
-            request=mock_request, db_session=db,
-        )
-        assert result.id == orphan.id
-        membership = (await db.execute(
-            select(UserOrganization).where(
-                UserOrganization.user_id == orphan.id,
-                UserOrganization.org_id == token_user.org_id,
-            )
-        )).scalars().first()
-        assert membership is not None
+        assert exc.value.status_code == 409
+        assert "nvite" in exc.value.detail
+        memberships = (await db.execute(
+            select(UserOrganization.org_id).where(UserOrganization.user_id == 42)
+        )).scalars().all()
+        assert memberships == ([other_org.id] if member_elsewhere else [])
+        mock_admin_side_effects["increase_feature_usage"].assert_not_called()
 
     async def test_duplicate_username_rejected(self, token_user, user, student_role, mock_request, db, mock_admin_side_effects):
         with pytest.raises(HTTPException) as exc:
@@ -1502,7 +1461,13 @@ class TestProvisionUser:
         assert (await db.execute(select(User).where(User.email == "escal@example.com"))).scalars().first() is None
 
     async def test_creator_can_grant_same_or_lower_role(self, token_user, user, student_role, mock_request, db, mock_admin_side_effects):
-        # Creator at Instructor (role 3) granting role 4 (User) must succeed.
+        # Creator at Instructor (role 3) granting role 4 (User) must succeed,
+        # provided their role lets them add users at all.
+        db.add(Role(
+            id=3, name="Instructor", description="", rights={"users": {"action_create": True}},
+            role_type=RoleTypeEnum.TYPE_GLOBAL, role_uuid="role_instructor_adds_users",
+            creation_date="", update_date="",
+        ))
         creator_membership = (await db.execute(
             select(UserOrganization).where(
                 UserOrganization.user_id == token_user.created_by_user_id,
@@ -1927,6 +1892,79 @@ class TestBulkEnroll:
         assert result["skipped"] == [9999]
 
 
+# ── Concurrent calls ─────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def other_request_wins(engine, org, course, user):
+    """Another request enrolls the user just before our first write to the trail tables."""
+    ids = {"org": org.id, "course": course.id, "user": user.id}
+    done = []
+
+    def _win(conn, _cursor, statement, *_rest):
+        if statement.startswith("INSERT INTO trail") and not done:
+            done.append(statement)
+            conn.exec_driver_sql(
+                "INSERT INTO trail (id, org_id, user_id, trail_uuid, creation_date, update_date) "
+                "VALUES (9, :org, :user, 'trail_other', '', '')", ids)
+            conn.exec_driver_sql(
+                "INSERT INTO trailrun (id, data, status, trail_id, course_id, org_id, user_id, creation_date, "
+                "update_date) VALUES (9, '{}', 'STATUS_IN_PROGRESS', 9, :course, :org, :user, '', '')", ids)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _win)
+    return done
+
+
+class TestConcurrentEnrollment:
+
+    async def _enrolled_once(self, db):
+        assert (await db.execute(select(Trail.id))).scalars().all() == [9]
+        assert (await db.execute(select(TrailRun.id))).scalars().all() == [9]
+
+    async def test_enroll_user(
+        self, other_request_wins, token_user, user, course, mock_request, db, mock_admin_side_effects
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await enroll_user(mock_request, token_user, user.id, course.course_uuid, db)
+        assert exc.value.status_code == 400
+        assert exc.value.detail == "User is already enrolled in this course"
+        assert other_request_wins
+        await self._enrolled_once(db)
+
+    async def test_bulk_enroll_users(
+        self, other_request_wins, token_user, user, second_user, course, mock_request, db, mock_admin_side_effects
+    ):
+        result = await bulk_enroll_users(
+            token_user=token_user, course_uuid=course.course_uuid,
+            user_ids=[second_user.id, user.id, second_user.id], request=mock_request, db_session=db,
+        )
+        assert other_request_wins
+        assert result == {
+            "enrolled": [second_user.id], "already_enrolled": [user.id, second_user.id], "skipped": [],
+        }
+        assert len((await db.execute(select(TrailRun.id))).scalars().all()) == 2
+
+    async def test_complete_activity(
+        self, other_request_wins, token_user, user, chapter_activity, mock_request, db, mock_admin_side_effects
+    ):
+        result = await complete_activity(mock_request, token_user, user.id, "activity_test123", db)
+        assert other_request_wins
+        assert (result["completed"], result["is_new_completion"]) == (True, True)
+        await self._enrolled_once(db)
+        step = (await db.execute(select(TrailStep))).scalars().one()
+        assert (step.trail_id, step.trailrun_id) == (9, 9)
+
+    async def test_complete_course(
+        self, other_request_wins, token_user, user, course, chapter_activity, mock_request, db, mock_admin_side_effects
+    ):
+        result = await complete_course(mock_request, token_user, user.id, course.course_uuid, db)
+        assert other_request_wins
+        assert (result["completed_count"], result["total_activities"]) == (1, 1)
+        await self._enrolled_once(db)
+        step = (await db.execute(select(TrailStep))).scalars().one()
+        assert (step.trail_id, step.trailrun_id) == (9, 9)
+
+
 # ── List course enrollments tests ───────────────────────────────────────────
 
 
@@ -2180,17 +2218,17 @@ class TestUpdateUserProfile:
         assert user.first_name == "Changed"
         assert user.email == original_email
 
-    async def test_duplicate_email_rejected(self, token_user, user, second_user, db):
+    async def test_duplicate_email_rejected(self, token_user, learner_user, second_user, db):
         with pytest.raises(HTTPException) as exc:
             await update_user_profile(
-                token_user, user.id, {"email": second_user.email}, db
+                token_user, learner_user.id, {"email": second_user.email}, db
             )
         assert exc.value.status_code == 400
 
-    async def test_duplicate_username_rejected(self, token_user, user, second_user, db):
+    async def test_duplicate_username_rejected(self, token_user, learner_user, second_user, db):
         with pytest.raises(HTTPException) as exc:
             await update_user_profile(
-                token_user, user.id, {"username": second_user.username}, db
+                token_user, learner_user.id, {"username": second_user.username}, db
             )
         assert exc.value.status_code == 400
 
@@ -2199,11 +2237,11 @@ class TestUpdateUserProfile:
             await update_user_profile(token_user, 9999, {"first_name": "X"}, db)
         assert exc.value.status_code == 404
 
-    async def test_rejects_url_in_display_name(self, token_user, user, db):
+    async def test_rejects_url_in_display_name(self, token_user, learner_user, db):
         # The admin API path must not be a way around the display-name URL guard.
         with pytest.raises(HTTPException) as exc:
             await update_user_profile(
-                token_user, user.id, {"username": "win money http://evil.io"}, db
+                token_user, learner_user.id, {"username": "win money http://evil.io"}, db
             )
         assert exc.value.status_code == 400
         assert exc.value.detail["code"] == "PROFILE_FIELD_INVALID"
@@ -2499,21 +2537,21 @@ class TestExportUserData:
 
 class TestAnonymizeUser:
 
-    async def test_scrubs_pii(self, token_user, user, db, mock_admin_side_effects):
-        original_email = user.email
-        result = await anonymize_user(token_user, user.id, db)
+    async def test_scrubs_pii(self, token_user, learner_user, db, mock_admin_side_effects):
+        original_email = learner_user.email
+        result = await anonymize_user(token_user, learner_user.id, db)
         assert result["api_tokens_revoked"] == 0
         assert "deleted-user-" in result["anonymized_email"]
 
-        await db.refresh(user)
-        assert user.email != original_email
-        assert user.email == f"deleted-user-{user.id}@anonymized.local"
-        assert user.first_name == "Deleted"
-        assert user.password == ""
-        assert user.email_verified is False
-        assert user.signup_method == "anonymized"
+        await db.refresh(learner_user)
+        assert learner_user.email != original_email
+        assert learner_user.email == f"deleted-user-{learner_user.id}@anonymized.local"
+        assert learner_user.first_name == "Deleted"
+        assert learner_user.password == ""
+        assert learner_user.email_verified is False
+        assert learner_user.signup_method == "anonymized"
 
-    async def test_revokes_api_tokens(self, token_user, user, db, mock_admin_side_effects):
+    async def test_revokes_api_tokens(self, token_user, learner_user, db, mock_admin_side_effects):
         api_token = APIToken(
             id=500,
             name="User's token",
@@ -2521,7 +2559,7 @@ class TestAnonymizeUser:
             token_prefix="lh_user500",
             token_hash="abc" * 20,
             org_id=token_user.org_id,
-            created_by_user_id=user.id,
+            created_by_user_id=learner_user.id,
             creation_date=str(datetime.now()),
             update_date=str(datetime.now()),
             is_active=True,
@@ -2529,15 +2567,15 @@ class TestAnonymizeUser:
         db.add(api_token)
         await db.commit()
 
-        result = await anonymize_user(token_user, user.id, db)
+        result = await anonymize_user(token_user, learner_user.id, db)
         assert result["api_tokens_revoked"] == 1
 
         remaining = (await db.execute(
-            select(APIToken).where(APIToken.created_by_user_id == user.id)
+            select(APIToken).where(APIToken.created_by_user_id == learner_user.id)
         )).scalars().all()
         assert remaining == []
 
-    async def test_does_not_revoke_other_org_api_tokens(self, token_user, user, other_org, db, mock_admin_side_effects):
+    async def test_does_not_revoke_other_org_api_tokens(self, token_user, learner_user, other_org, db, mock_admin_side_effects):
         """Anonymize in org A must NOT delete the user's API tokens in org B."""
         other_org_token = APIToken(
             id=600,
@@ -2546,7 +2584,7 @@ class TestAnonymizeUser:
             token_prefix="lh_user600",
             token_hash="def" * 20,
             org_id=other_org.id,
-            created_by_user_id=user.id,
+            created_by_user_id=learner_user.id,
             creation_date=str(datetime.now()),
             update_date=str(datetime.now()),
             is_active=True,
@@ -2554,7 +2592,7 @@ class TestAnonymizeUser:
         db.add(other_org_token)
         await db.commit()
 
-        result = await anonymize_user(token_user, user.id, db)
+        result = await anonymize_user(token_user, learner_user.id, db)
         assert result["api_tokens_revoked"] == 0
 
         remaining = (await db.execute(

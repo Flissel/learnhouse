@@ -5,14 +5,17 @@ import { useRouter } from 'next/navigation'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
 import { getUriWithOrg } from '@services/config/config'
 import { getOffersByResource } from '@services/payments/offers'
-import { UserPen, ClockIcon, ArrowRight, BookOpen, UserPlus } from 'lucide-react'
+import { UserPen, ClockIcon, ArrowRight, BookOpen } from 'lucide-react'
 import { OfferCard } from './OfferCard'
+import FremdesAngebot from './FremdesAngebot'
 import { applyForContributor } from '@services/courses/courses'
 import toast from 'react-hot-toast'
 import { useContributorStatus } from '../../../../hooks/useContributorStatus'
 import CourseProgress from '../CourseProgress/CourseProgress'
 import UserAvatar from '@components/Objects/UserAvatar'
-import { useOrg, useOrgMembership } from '@components/Contexts/OrgContext'
+import BeitrittHinweis from './BeitrittHinweis'
+import type { KursAnbieter } from '@/lib/learning/beitritt'
+import { useOrg } from '@components/Contexts/OrgContext'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
 import { useTranslation } from 'react-i18next'
@@ -47,13 +50,20 @@ interface Course {
 interface CourseActionsProps {
   courseuuid: string
   orgslug: string
-  course: Course & {
-    org_id: number
-  }
+  course: Course & KursAnbieter
   trailData?: any
 }
 
-function CoursesActions({ courseuuid, orgslug, course, trailData }: CourseActionsProps) {
+function CoursesActions(props: CourseActionsProps) {
+  return (
+    <>
+      <BeitrittHinweis course={props.course} orgslug={props.orgslug} />
+      <KursAktionen {...props} />
+    </>
+  )
+}
+
+function KursAktionen({ courseuuid, orgslug, course, trailData }: CourseActionsProps) {
   const { t } = useTranslation()
   const router = useRouter()
   const session = useLHSession() as any
@@ -61,8 +71,6 @@ function CoursesActions({ courseuuid, orgslug, course, trailData }: CourseAction
   const [isContributeLoading, setIsContributeLoading] = useState(false)
   const { contributorStatus, refetch } = useContributorStatus(courseuuid)
   const [isProgressOpen, setIsProgressOpen] = useState(false)
-  const org = useOrg() as any
-  const { isUserPartOfTheOrg } = useOrgMembership()
   const queryClient = useQueryClient()
   const { track } = useLHAnalytics('learner')
 
@@ -79,12 +87,14 @@ function CoursesActions({ courseuuid, orgslug, course, trailData }: CourseAction
 
   // Public endpoint — no auth needed, works for unauthenticated visitors too
   const { data: offersResult, isLoading } = useQuery({
-    queryKey: ['offers', 'by-resource', org?.id, resourceUuid],
-    queryFn: () => getOffersByResource(org.id, resourceUuid!),
-    enabled: !!org && !!resourceUuid,
+    queryKey: ['offers', 'by-resource', course.org_id, resourceUuid],
+    queryFn: () => getOffersByResource(course.org_id, resourceUuid!),
+    enabled: !!course.org_id && !!resourceUuid,
     staleTime: 60_000,
   });
   const linkedOffers: any[] = asArray(offersResult);
+  const org = useOrg() as { id?: number } | null
+  const fremd = org !== null && org.id !== course.org_id
 
   const handleCourseAction = async () => {
     if (!session.data?.user) {
@@ -92,12 +102,6 @@ function CoursesActions({ courseuuid, orgslug, course, trailData }: CourseAction
         reason: 'unauthenticated',
         intended_action: isStarted ? 'leave_course' : 'start_course',
       })
-      router.push(getUriWithOrg(orgslug, '/signup'))
-      return
-    }
-
-    // Check if user is part of the organization
-    if (!isUserPartOfTheOrg) {
       router.push(getUriWithOrg(orgslug, '/signup'))
       return
     }
@@ -110,12 +114,12 @@ function CoursesActions({ courseuuid, orgslug, course, trailData }: CourseAction
     try {
       if (isStarted) {
         await removeCourse('course_' + courseuuid, orgslug, session.data?.tokens?.access_token)
-        if (org?.id) queryClient.invalidateQueries({ queryKey: queryKeys.trail.org(org.id) })
+        queryClient.invalidateQueries({ queryKey: queryKeys.trail.org(course.org_id) })
         track(AnalyticsEvent.CourseLeft, { course_uuid: cleanCourseUuid })
         toast.success(t('courses.leave_course_success'), { id: loadingToast })
       } else {
         await startCourse('course_' + courseuuid, orgslug, session.data?.tokens?.access_token)
-        if (org?.id) queryClient.invalidateQueries({ queryKey: queryKeys.trail.org(org.id) })
+        queryClient.invalidateQueries({ queryKey: queryKeys.trail.org(course.org_id) })
         track(AnalyticsEvent.CourseStarted, {
           course_uuid: cleanCourseUuid,
           total_activities: course.chapters?.reduce((acc: number, chapter: any) => acc + chapter.activities.length, 0) || 0,
@@ -385,32 +389,6 @@ function CoursesActions({ courseuuid, orgslug, course, trailData }: CourseAction
     return <div className="animate-pulse h-20 bg-gray-100 rounded-lg nice-shadow" />
   }
 
-  // Show join organization prompt for authenticated users who are not part of the org
-  if (session.data?.user && !isUserPartOfTheOrg) {
-    return (
-      <div className="bg-white shadow-md shadow-gray-300/25 outline outline-1 outline-neutral-200/40 rounded-lg overflow-hidden p-4">
-        <div className="space-y-4">
-          <div className="p-4 bg-amber-50 border border-amber-200 rounded-lg nice-shadow">
-            <div className="flex items-center gap-3">
-              <UserPlus className="w-5 h-5 text-amber-800" />
-              <h3 className="text-amber-800 font-semibold">{t('courses.join_org_required')}</h3>
-            </div>
-            <p className="text-amber-700 text-sm mt-1">
-              {t('courses.join_org_required_description')}
-            </p>
-          </div>
-          <a
-            href={getUriWithOrg(orgslug, '/signup')}
-            className="w-full bg-neutral-900 text-white py-3 rounded-lg nice-shadow font-semibold hover:bg-neutral-800 transition-colors flex items-center justify-center gap-2"
-          >
-            <UserPlus className="w-5 h-5" />
-            {t('courses.join_organization')}
-          </a>
-        </div>
-      </div>
-    )
-  }
-
   if (linkedOffers.length > 0) {
     // User already enrolled / started — show "you own this" notice + leave button
     if (isStarted) {
@@ -446,14 +424,18 @@ function CoursesActions({ courseuuid, orgslug, course, trailData }: CourseAction
     // Not enrolled — show all available offers
     return (
       <div className="space-y-3">
-        {linkedOffers.length > 1 && (
-          <p className="text-xs text-gray-400 font-medium px-1">
-            {linkedOffers.length} options available
-          </p>
+        {fremd ? <FremdesAngebot anbieter={course.org_name} /> : (
+          <>
+            {linkedOffers.length > 1 && (
+              <p className="text-xs text-gray-400 font-medium px-1">
+                {linkedOffers.length} options available
+              </p>
+            )}
+            {linkedOffers.map((offer: any) => (
+              <OfferCard key={offer.offer_id} offer={offer} orgslug={orgslug} />
+            ))}
+          </>
         )}
-        {linkedOffers.map((offer: any) => (
-          <OfferCard key={offer.offer_id} offer={offer} orgslug={orgslug} />
-        ))}
         {renderContributorButton()}
       </div>
     )

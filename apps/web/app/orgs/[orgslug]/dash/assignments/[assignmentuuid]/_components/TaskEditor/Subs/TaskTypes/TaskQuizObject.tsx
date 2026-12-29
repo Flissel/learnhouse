@@ -442,8 +442,8 @@ function TaskQuizObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskQui
                 if (!opts?.silent) {
                     queryClient.invalidateQueries({ queryKey: queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid) });
                 } else {
-                    queryClient.setQueryData(
-                        queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid),
+                    queryClient.setQueriesData(
+                        { queryKey: queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid) },
                         (old: any) => {
                             // Only patch an existing map — never fabricate one, or a
                             // task with no fetched batch would hydrate from thin air.

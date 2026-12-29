@@ -46,6 +46,13 @@ function SaveState(props: { orgslug: string }) {
     unsyncedChangesRef.current = course?.unsyncedChanges ?? {}
   }, [course?.unsyncedChanges])
 
+  // What the course was when last in step with the server. Sent along unchanged, an old value would
+  // undo what the administration has decided meanwhile about reading without signing in.
+  const publicBeforeRef = useRef<unknown>(undefined)
+  useEffect(() => {
+    if (saved) publicBeforeRef.current = courseStructure?.public
+  }, [saved, courseStructure?.public])
+
   const saveCourseState = useCallback(async () => {
     if (saved || isSaving || saveInProgressRef.current || !courseStructure?.course_uuid) {
       return
@@ -88,6 +95,7 @@ function SaveState(props: { orgslug: string }) {
         // immediately after editing doesn't lose the latest values
         const dataToSave = { ...courseStructure, ...unsyncedChangesRef.current }
         delete dataToSave._certificationData // Don't send certification temp data to course endpoint
+        if (dataToSave.public === publicBeforeRef.current) delete dataToSave.public
 
         await updateCourse(
           courseStructure.course_uuid,

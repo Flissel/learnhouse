@@ -6,7 +6,7 @@ schema-valid and safe to insert. Same guard/credit ordering as the other AI rout
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -19,6 +19,7 @@ from src.db.users import PublicUser
 from src.security.auth import get_authenticated_user
 from src.security.features_utils.usage import refund_ai_credit, reserve_ai_credit
 from src.security.org_auth import is_org_member, enforce_org_mfa
+from src.security.rbac import AccessAction, check_resource_access
 from src.services.ai.generations import (
     delete_generation,
     list_generations,
@@ -54,8 +55,13 @@ async def _authorize_org(org_id: int, user: PublicUser, db_session: AsyncSession
 
 
 async def _load_activity_content(
-    activity_uuid: str, org_id: int, db_session: AsyncSession
+    request: Request, activity_uuid: str, org_id: int, current_user: PublicUser, db_session: AsyncSession
 ) -> tuple[dict | None, int | None]:
+    """Return (content, activity_id) of an activity in the org.
+
+    Grounding a scenario on (possibly restricted or draft) content is an authoring
+    action, as for the quiz: 403 unless the caller may update the course.
+    """
     activity = (
         await db_session.execute(
             select(Activity).where(Activity.activity_uuid == activity_uuid)
@@ -68,6 +74,7 @@ async def _load_activity_content(
     ).scalars().first()
     if not course or course.org_id != org_id:
         return None, None
+    await check_resource_access(request, db_session, current_user, course.course_uuid, AccessAction.UPDATE)
     return (activity.content or None), activity.id
 
 
@@ -83,6 +90,7 @@ async def _load_activity_content(
 )
 async def api_generate_scenario(
     body: GenerateScenarioRequest,
+    request: Request,
     current_user: PublicUser = Depends(get_authenticated_user),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> GenerateScenarioResponse:
@@ -96,7 +104,7 @@ async def api_generate_scenario(
     activity_id: int | None = None
     if body.activity_uuid:
         activity_content, activity_id = await _load_activity_content(
-            body.activity_uuid, org.id, db_session
+            request, body.activity_uuid, org.id, current_user, db_session
         )
 
     enforce_ai_rate_limit(current_user.id, org.id)

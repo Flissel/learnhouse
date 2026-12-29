@@ -18,7 +18,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.core.events.database import get_db_session
 from src.db.users import PublicUser, AnonymousUser, APITokenUser
 from src.security.auth import get_current_user, resolve_acting_user_id
-from src.security.org_auth import is_org_member, enforce_org_mfa
+from src.security.org_auth import is_org_member, enforce_org_mfa, require_create_permission_in_org
 from src.security.rbac import check_resource_access, AccessAction
 from src.security.features_utils.usage import (
     reserve_ai_credit,
@@ -44,6 +44,7 @@ from src.services.ai.schemas.courseplanning import (
     FinalizeCoursePlanResponse,
     CoursePlanningMessage,
 )
+from src.services.learning.sichtbarkeit import SICHT_ALLE, erste_sicht, sicht_setzen
 
 logger = logging.getLogger(__name__)
 
@@ -317,6 +318,7 @@ async def finalize_course_plan(
     # rather than an authorization one, and adding it would start refusing a
     # call that works today. Worth closing separately, on its own terms.
     await check_resource_access(request, db_session, current_user, "course_x", AccessAction.CREATE)
+    await require_create_permission_in_org(current_user, org.id, db_session, "courses")
 
     plan = finalize_request.plan
 
@@ -337,6 +339,9 @@ async def finalize_course_plan(
     )
 
     db_session.add(course)
+    await db_session.flush()
+    sicht = await erste_sicht(db_session, course.org_id, SICHT_ALLE)
+    await sicht_setzen(db_session, course.id, sicht, resolve_acting_user_id(current_user))
     await db_session.commit()
     await db_session.refresh(course)
 

@@ -2,19 +2,19 @@
 import React, { useState } from 'react'
 import { WarningCircle, Globe, FloppyDisk, SpinnerGap } from '@phosphor-icons/react'
 import { updateActivity } from '@services/courses/activities'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
 import toast from 'react-hot-toast'
+import { darfSchreiben } from '@/lib/auth/schreibschutz'
 import { toEmbedUrl } from '@/lib/media/embedUrl'
 
 interface EmbedActivityProps {
   activity: any
   editable?: boolean
+  /** What to save with when `editable`: the token of whoever opened the editor. */
+  accessToken?: string
   style?: React.CSSProperties
 }
 
-function EmbedActivity({ activity, editable = false, style }: EmbedActivityProps) {
-  const session = useLHSession() as any
-  const access_token = session?.data?.tokens?.access_token
+function EmbedActivity({ activity, editable = false, accessToken, style }: EmbedActivityProps) {
   const embedUrl = activity.content?.embed_url || ''
 
   const [editUrl, setEditUrl] = useState(embedUrl)
@@ -22,14 +22,15 @@ function EmbedActivity({ activity, editable = false, style }: EmbedActivityProps
   const [, setError] = useState(!embedUrl)
 
   const handleSaveUrl = async () => {
-    if (!editUrl.trim()) return
+    if (!editUrl.trim() || !darfSchreiben(accessToken, toast.error)) return
     setSaving(true)
     try {
-      await updateActivity(
+      const res = await updateActivity(
         { content: { embed_url: editUrl.trim() } },
         activity.activity_uuid,
-        access_token
+        accessToken
       )
+      if (!res.success) throw res
       toast.success('Embed URL updated')
       setError(false)
     } catch {

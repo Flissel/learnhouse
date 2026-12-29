@@ -1,6 +1,6 @@
 from enum import Enum
-from typing import Optional, Union
-from pydantic import BaseModel
+from typing import Annotated, Any, Optional, Union
+from pydantic import BaseModel, WrapValidator
 from sqlalchemy import JSON, Column, ForeignKey, Index, Integer
 from sqlmodel import Field, SQLModel
 
@@ -91,6 +91,28 @@ class Rights(BaseModel):
         return getattr(self, item)
 
 
+def rights_problem(rights: dict) -> Optional[str]:
+    """What keeps a new or changed role from having these rights: an unknown resource, or a value that is no boolean"""
+    for resource, permissions in rights.items():
+        if resource not in Rights.model_fields:
+            return f"Unknown right: {resource}"
+        if not isinstance(permissions, dict):
+            return f"Right '{resource}' must be a JSON object"
+        for action, value in permissions.items():
+            if not isinstance(value, bool):
+                return f"Permission '{action}' for '{resource}' must be a boolean"
+    return None
+
+
+def _keep_problem_visible(value: Any, handler) -> Any:
+    """``Rights`` silently drops names it does not know; such rights stay as sent, so the service can refuse them"""
+    validated = handler(value)
+    return value if isinstance(value, dict) and rights_problem(value) else validated
+
+
+IncomingRights = Annotated[Optional[Union[Rights, dict]], WrapValidator(_keep_problem_visible)]
+
+
 # Database Models
 
 
@@ -131,6 +153,7 @@ class RoleRead(RoleBase):
 
 
 class RoleCreate(RoleBase):
+    rights: IncomingRights = Field(default_factory=dict)
     org_id: Optional[int] = Field(default=None, foreign_key="organization.id")
 
 
@@ -138,4 +161,4 @@ class RoleUpdate(SQLModel):
     role_id: int = Field(default=None, foreign_key="role.id")
     name: Optional[str] = None
     description: Optional[str] = None
-    rights: Optional[Union[Rights, dict]] = Field(default_factory=dict, sa_column=Column(JSON))
+    rights: IncomingRights = Field(default_factory=dict)

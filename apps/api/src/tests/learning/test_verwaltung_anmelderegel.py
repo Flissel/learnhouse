@@ -2,7 +2,7 @@
 
 The rules are the real ones, stored in the provider's configuration, and the calls go through the
 routes. A rule's answer is kept per database session (one request in production, one test here), so the
-data is prepared by the Admin and only the Kursleiter under test acts once the rule stands.
+data is prepared by one Admin or Root, and only other people act once the rule stands.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from datetime import datetime
 
 import pytest
 from httpx import AsyncClient, Response
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from src.db.courses.courses import Course
 from src.db.learning.teil_b import LearningEntfernung, LearningGruppe, LearningLink
@@ -21,8 +21,9 @@ from src.db.user_mfa import UserMFA
 from src.db.user_organizations import UserOrganization
 from src.db.usergroup_user import UserGroupUser
 from src.db.usergroups import UserGroup
+from src.db.users import User
 from src.security.session_context import SessionProvenance, set_session_provenance
-from src.services.learning.verwaltung import NICHT_ERLAUBT, gruppe_anlegen, link_erzeugen
+from src.services.learning.verwaltung import NICHT_ERLAUBT, Rolle, gruppe_anlegen, link_erzeugen, rolle_von
 from src.tests.learning.test_verwaltung import (  # noqa: F401  (fixtures)
     kurs_a,
     kurs_b,
@@ -30,7 +31,13 @@ from src.tests.learning.test_verwaltung import (  # noqa: F401  (fixtures)
     org2,
     rollen,
 )
-from src.tests.learning.test_verwaltung_routen import _client, _Wer, lernmodus  # noqa: F401  (fixture)
+from src.tests.learning.test_verwaltung_routen import (  # noqa: F401  (fixture)
+    PASSWORT,
+    _client,
+    _ohne_nebenwirkungen,
+    _Wer,
+    lernmodus,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -142,12 +149,13 @@ async def test_regel_des_anbieters_sperrt_die_verwaltung(
     vorher = await _stand(db)
     set_session_provenance(SessionProvenance(amr="password", org_id=org2.id))
     wer = _Wer()
-    wer.user = leute["leiter_a"]
     async with _client(db, wer) as client:
-        antwort = await aktion(client, bestand)
+        for name in ("leiter_a", "admin_a2"):
+            wer.user = leute[name]
+            antwort = await aktion(client, bestand)
+            assert antwort.status_code == 403, (name, antwort.text)
+            assert antwort.json()["detail"]["code"] == code, name
 
-    assert antwort.status_code == 403, antwort.text
-    assert antwort.json()["detail"]["code"] == code
     assert await _stand(db) == vorher
 
 
@@ -222,3 +230,117 @@ async def test_ohne_recht_bleibt_die_antwort_dieselbe(db, leute, bestand, lernmo
             wer.user = leute[name]
             antwort = await aktion(client, bestand)
             assert (antwort.status_code, antwort.json()) == (403, {"detail": NICHT_ERLAUBT}), name
+
+
+# --- Invitation links: a rule keeps a member from gaining rights, not from joining ---------------
+
+
+async def _annehmen(db, person, token: str) -> Response:
+    wer = _Wer()
+    wer.user = person
+    async with _client(db, wer) as client:
+        return await client.post(f"/api/v1/learning/einladung/{token}/annehmen")
+
+
+@pytest.mark.parametrize("name, art", [("leiter_a", "admin"), ("person_a", "kursleiter"), ("neu", "kursleiter")])
+@pytest.mark.parametrize("security, code", [
+    pytest.param(ZWEI_FAKTOR, "MFA_REQUIRED_BY_ORG", id="zwei_faktor"),
+    pytest.param(NUR_SSO, "AUTH_METHOD_NOT_ALLOWED", id="anmeldeweg"),
+    pytest.param(NUR_EIGENE_SITZUNG, "SESSION_NOT_BOUND_TO_ORG", id="fremde_sitzung"),
+])
+async def test_gesperrtes_mitglied_steigt_nicht_per_link_auf(
+    db, org, org2, leute, lernmodus, name, art, security, code
+) -> None:
+    _, token = await link_erzeugen(db, leute["root"], art, org.id)
+    await _regel(db, org.id, security)
+    vorher = await _stand(db)
+    set_session_provenance(SessionProvenance(amr="password", org_id=org2.id))
+
+    antwort = await _annehmen(db, leute[name], token)
+
+    assert antwort.status_code == 403, antwort.text
+    assert antwort.json()["detail"]["code"] == code
+    assert await _stand(db) == vorher  # the link stays valid: she can redeem it once she meets the rule
+
+
+async def test_austritt_umgeht_die_regel_nicht(db, org, leute, lernmodus) -> None:
+    """Leaving and coming back by link must not count as new and restart the grace period."""
+    _, token = await link_erzeugen(db, leute["root"], "admin", org.id)
+    await _regel(db, org.id, {**ZWEI_FAKTOR, "require_2fa_grace_days": 7})
+    leiter = leute["leiter_a"]
+    await db.execute(delete(UserOrganization).where(UserOrganization.user_id == leiter.id))
+    await db.commit()
+
+    antwort = await _annehmen(db, leiter, token)
+
+    assert antwort.status_code == 403, antwort.text
+    assert antwort.json()["detail"]["code"] == "MFA_REQUIRED_BY_ORG"
+    assert await rolle_von(db, leiter, org.id) is None
+
+
+async def test_wiedereintritt_per_gruppe_startet_die_frist_nicht_neu(db, org, leute, kurs_a, lernmodus) -> None:
+    """Out, back in as Teilnehmende through a group link, then up again: the fresh membership buys no time."""
+    _, gruppen_token = await gruppe_anlegen(db, leute["admin_a"], org.id, kurs_a.course_uuid, "Montag")
+    _, admin_token = await link_erzeugen(db, leute["root"], "admin", org.id)
+    await _regel(db, org.id, {**ZWEI_FAKTOR, "require_2fa_grace_days": 7})
+    leiter = leute["leiter_a"]
+    await db.execute(delete(UserOrganization).where(UserOrganization.user_id == leiter.id))
+    await db.commit()
+    assert (await _annehmen(db, leiter, gruppen_token)).status_code == 200
+
+    antwort = await _annehmen(db, leiter, admin_token)
+
+    assert antwort.status_code == 403, antwort.text
+    assert antwort.json()["detail"]["code"] == "MFA_REQUIRED_BY_ORG"
+    assert await rolle_von(db, leiter, org.id) == Rolle.TEILNEHMEND
+
+
+async def test_aufstieg_innerhalb_der_frist_der_regel_bleibt_moeglich(db, org, leute, lernmodus) -> None:
+    _, token = await link_erzeugen(db, leute["root"], "admin", org.id)
+    await _regel(db, org.id, {**ZWEI_FAKTOR, "require_2fa_grace_days": 7,
+                              "require_2fa_enabled_at": datetime.now().isoformat()})
+
+    antwort = await _annehmen(db, leute["leiter_a"], token)
+
+    assert (antwort.status_code, antwort.json()["rolle"]) == (200, "admin")
+
+
+async def test_mitglied_mit_zweitem_faktor_steigt_per_link_auf(db, org, leute, lernmodus) -> None:
+    _, token = await link_erzeugen(db, leute["root"], "admin", org.id)
+    await _regel(db, org.id, ZWEI_FAKTOR)
+    await _zweiter_faktor(db, leute["leiter_a"].id)
+
+    antwort = await _annehmen(db, leute["leiter_a"], token)
+
+    assert (antwort.status_code, antwort.json()["rolle"]) == (200, "admin")
+
+
+@pytest.mark.parametrize("name", ["person_a", "neu"])
+async def test_beitritt_ohne_hoehere_rolle_bleibt_offen(db, org, leute, kurs_a, lernmodus, name) -> None:
+    """Joining a group (or the provider) works as before; the course itself stays shut until the rule is met."""
+    gruppe, token = await gruppe_anlegen(db, leute["admin_a"], org.id, kurs_a.course_uuid, "Montag")
+    await _regel(db, org.id, NUR_SSO)
+    set_session_provenance(SessionProvenance(amr="password", org_id=org.id))
+
+    antwort = await _annehmen(db, leute[name], token)
+
+    assert antwort.status_code == 200, antwort.text
+    assert antwort.json()["gruppe_id"] == gruppe.id
+    assert antwort.json()["uebergabe_url"] is None
+
+
+@pytest.mark.parametrize("security", [ZWEI_FAKTOR, NUR_EIGENE_SITZUNG], ids=["zwei_faktor", "fremde_sitzung"])
+async def test_neues_konto_erhaelt_die_rolle_des_links(db, org, leute, lernmodus, security) -> None:
+    """A new account has no session and no second factor yet: it gets its role, the rule holds afterwards."""
+    _, token = await link_erzeugen(db, leute["root"], "kursleiter", org.id)
+    await _regel(db, org.id, security)
+    async with _client(db, _Wer()) as client:
+        with _ohne_nebenwirkungen():
+            konto = await client.post(f"/api/v1/learning/einladung/{token}/konto",
+                                      json={"email": "person-k@example.com", "username": "person-k",
+                                            "password": PASSWORT})
+
+    assert konto.status_code == 200, konto.text
+    assert konto.json()["rolle"] == "kursleiter"
+    neu = (await db.execute(select(User).where(User.username == "person-k"))).scalars().one()
+    assert await rolle_von(db, neu, org.id) is Rolle.KURSLEITER

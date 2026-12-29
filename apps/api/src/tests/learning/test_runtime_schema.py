@@ -80,12 +80,11 @@ def _teil_b_revision():
     config = Config(str(runtime_schema.APP_ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(runtime_schema.APP_ROOT / "migrations"))
     script = ScriptDirectory.from_config(config)
-    heads = script.get_heads()
-    assert len(heads) == 1
-    return script.get_revision(heads[0])
+    assert len(script.get_heads()) == 1
+    return script.get_revision("bbfd7dc8ca72")
 
 
-def test_teil_b_migration_is_the_single_head_after_the_service_state() -> None:
+def test_teil_b_migration_follows_the_service_state_on_a_single_line() -> None:
     assert _teil_b_revision().down_revision == "d0e1f2a3b4c5"
 
 

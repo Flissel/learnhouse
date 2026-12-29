@@ -1,7 +1,7 @@
 'use client';
 import React, { useEffect, useState } from 'react';
 import { useOrg } from '@components/Contexts/OrgContext';
-import { useLHSession } from '@components/Contexts/LHSessionContext';
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext';
 import { createOffer } from '@services/payments/offers';
 import { getPaymentsGroups } from '@services/payments/groups';
 import { Formik, Form, Field, ErrorMessage } from 'formik';
@@ -68,8 +68,9 @@ const CreateOfferForm: React.FC<{ onSuccess: () => void }> = ({ onSuccess }) => 
   const groups: any[] = Array.isArray(groupsResult?.data) ? groupsResult.data : Array.isArray(groupsResult) ? groupsResult : [];
 
   // Courses for the direct course picker
+  const person = usePerson();
   const { data: courses } = useQuery({
-    queryKey: queryKeys.courses.list(org?.slug ?? ''),
+    queryKey: queryKeys.courses.mitEntwuerfen(org?.slug ?? '', 100, person),
     queryFn: () => getOrgCourses(org.slug, null, token, true),
     enabled: !!(org?.slug && token),
     staleTime: 60_000,

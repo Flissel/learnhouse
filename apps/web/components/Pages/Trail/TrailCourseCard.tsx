@@ -5,7 +5,7 @@ import { removeCourse } from '@services/courses/activity'
 import { getCourseMetadata } from '@services/courses/courses'
 import { getCourseThumbnailMediaDirectory } from '@services/media/media'
 import { revalidateTags } from '@services/utils/ts/requests'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import { getUserCertificates } from '@services/courses/certifications'
 import { useCourseCertification } from '@components/Hooks/useCourseCertification'
 import Link from 'next/link'
@@ -33,6 +33,7 @@ function TrailCourseCard(props: TrailCourseCardProps) {
   const { t } = useTranslation()
   const org = useOrg() as any
   const session = useLHSession() as any;
+  const person = usePerson();
   const access_token = session?.data?.tokens?.access_token;
   const courseid = props.course.course_uuid.replace('course_', '')
   const course = props.course
@@ -62,8 +63,9 @@ function TrailCourseCard(props: TrailCourseCardProps) {
   const showCertificateUI = certificationEnabled || certificationUnknown
 
   const handleMouseEnter = () => {
+    if (person === undefined) return
     queryClient.prefetchQuery({
-      queryKey: queryKeys.courses.meta(courseid),
+      queryKey: queryKeys.courses.metaFor(courseid, person),
       queryFn: () => getCourseMetadata(courseid, {}, access_token, { slim: true }),
       staleTime: 60_000,
     })

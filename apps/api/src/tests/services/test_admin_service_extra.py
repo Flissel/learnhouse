@@ -333,6 +333,8 @@ async def test_revoke_certificate_course_wrong_org_raises_404(db, org, course, u
 async def test_remove_user_from_org_invalidate_cache_raises_is_swallowed(db, org, admin_role, user_role):
     """Lines 847-848: _invalidate_session_cache raises → swallowed, function succeeds."""
     token_user = _make_token_user(org.id)
+    creator = await _create_user(db, user_id=1, username="creator1", email="creator1@test.com")
+    await _add_user_to_org(db, creator, org, role_id=admin_role.id)
 
     # We need an admin user in the org too (so we're not removing the last admin)
     admin_user = await _create_user(db, user_id=60, username="admin60", email="admin60@test.com")
@@ -358,6 +360,8 @@ async def test_remove_user_from_org_invalidate_cache_raises_is_swallowed(db, org
 async def test_remove_user_from_org_decrease_feature_usage_raises_is_swallowed(db, org, admin_role, user_role):
     """Lines 852-853: decrease_feature_usage raises → swallowed, function succeeds."""
     token_user = _make_token_user(org.id)
+    creator = await _create_user(db, user_id=1, username="creator1", email="creator1@test.com")
+    await _add_user_to_org(db, creator, org, role_id=admin_role.id)
 
     admin_user = await _create_user(db, user_id=63, username="admin63", email="admin63@test.com")
     await _add_user_to_org(db, admin_user, org, role_id=admin_role.id)
@@ -382,9 +386,11 @@ async def test_remove_user_from_org_decrease_feature_usage_raises_is_swallowed(d
 
 
 @pytest.mark.asyncio
-async def test_update_user_profile_invalidate_cache_raises_is_swallowed(db, org, user_role):
+async def test_update_user_profile_invalidate_cache_raises_is_swallowed(db, org, admin_role, user_role):
     """Lines 1509-1510: _invalidate_session_cache raises → swallowed."""
     token_user = _make_token_user(org.id)
+    creator = await _create_user(db, user_id=1, username="creator1", email="creator1@test.com")
+    await _add_user_to_org(db, creator, org, role_id=admin_role.id)
     user = await _create_user(db, user_id=70, username="profile70", email="profile70@test.com")
     await _add_user_to_org(db, user, org, role_id=user_role.id)
 
@@ -482,6 +488,8 @@ async def test_bulk_unenroll_users_user_not_enrolled_goes_to_not_enrolled(db, or
 async def test_anonymize_user_invalidate_cache_raises_is_swallowed(db, org, user_role):
     """Lines 1979-1980: _invalidate_session_cache raises → swallowed."""
     token_user = _make_token_user(org.id)
+    creator = await _create_user(db, user_id=1, username="creator", email="creator@test.com")
+    await _add_user_to_org(db, creator, org, role_id=1)
     user = await _create_user(db, user_id=100, username="anon100", email="anon100@test.com")
     await _add_user_to_org(db, user, org, role_id=user_role.id)
 
@@ -522,9 +530,11 @@ async def test_get_course_analytics_with_certification_and_cert_users(db, org, c
 
 
 @pytest.mark.asyncio
-async def test_remove_user_from_org_admin_no_membership_row_raises_404(db, org):
+async def test_remove_user_from_org_admin_no_membership_row_raises_404(db, org, admin_role):
     """Line 827: _get_user_in_org succeeds but UserOrganization row missing."""
     token_user = _make_token_user(org.id)
+    creator = await _create_user(db, user_id=1, username="creator1", email="creator1@test.com")
+    await _add_user_to_org(db, creator, org, role_id=admin_role.id)
     user = await _create_user(db, user_id=120, username="orphan120", email="orphan120@test.com")
 
     with patch("src.services.admin.admin._get_user_in_org", return_value=user):

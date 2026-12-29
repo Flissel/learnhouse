@@ -30,10 +30,9 @@ function render(state: LearningShellState, items = courses) {
 }
 
 describe('LearningShell', () => {
-  test('renders the approved four-area workspace and permanent status strip', () => {
+  test('renders the approved workspace areas and permanent status strip', () => {
     const html = render('ready')
 
-    expect(html).toContain('data-testid="space-rail"')
     expect(html).toContain('data-testid="course-outline"')
     expect(html).toContain('data-testid="learning-workspace"')
     expect(html).toContain('data-testid="agent-panel"')

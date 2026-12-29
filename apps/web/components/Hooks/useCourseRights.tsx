@@ -2,7 +2,7 @@
 import { getCourseRights } from '@services/courses/courses'
 import { useQuery } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson, usePersonDerAnsicht } from '@components/Contexts/LHSessionContext'
 
 export interface CourseRights {
   course_uuid: string
@@ -40,11 +40,14 @@ export interface CourseRights {
 export function useCourseRights(courseuuid: string) {
   const session = useLHSession() as any
   const access_token = session?.data?.tokens?.access_token
+  // Signed out, an open editor keeps its rights, and with them the text typed there.
+  const angemeldet = usePerson()
+  const person = usePersonDerAnsicht()
 
   const { data: rights, error, isLoading } = useQuery<CourseRights>({
-    queryKey: queryKeys.courses.rights(courseuuid),
+    queryKey: queryKeys.courses.rights(courseuuid, person),
     queryFn: () => getCourseRights(courseuuid, access_token),
-    enabled: !!courseuuid && !!access_token,
+    enabled: !!courseuuid && !!access_token && person !== undefined && person === angemeldet,
     staleTime: 60_000,
   })
 

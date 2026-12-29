@@ -15,7 +15,7 @@ import {
   Globe,
 } from '@phosphor-icons/react'
 
-import { useAuth } from '@components/Contexts/AuthContext'
+import { useLHSession, usePersonDerAnsicht } from '@components/Contexts/LHSessionContext'
 import { getCourseMetadata } from '@services/courses/courses'
 
 interface ActivitySwitcherProps {
@@ -54,7 +54,8 @@ export default function ActivitySwitcher({
   onSave,
 }: ActivitySwitcherProps) {
   const router = useRouter()
-  const { accessToken } = useAuth()
+  const accessToken = useLHSession()?.data?.tokens?.access_token
+  const person = usePersonDerAnsicht()
   const [open, setOpen] = React.useState(false)
   const closeTimerRef = React.useRef<number | null>(null)
   const scrollRef = React.useRef<HTMLDivElement>(null)
@@ -68,18 +69,19 @@ export default function ActivitySwitcher({
   // Share the cache entry with CourseProvider's withUnpublishedActivities
   // variant so a single fetch backs both consumers.
   const { data } = useQuery({
-    queryKey: ['course', cleanCourseUuid, 'meta', 'withUnpublished'],
+    queryKey: ['course', cleanCourseUuid, 'meta', 'withUnpublished', person],
     queryFn: () =>
       getCourseMetadata(
         cleanCourseUuid,
         {},
-        accessToken ?? undefined,
+        accessToken,
         { withUnpublishedActivities: true }
       ),
     enabled: !!cleanCourseUuid && !!accessToken,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
-    placeholderData: (prev) => prev,
+    // The previous course may stay while the next one loads, but not the previous person's.
+    placeholderData: (prev, abfrage) => (abfrage?.queryKey.at(-1) === person ? prev : undefined),
   })
 
   const chapters: any[] = data?.chapters ?? []

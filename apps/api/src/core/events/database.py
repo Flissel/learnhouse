@@ -45,6 +45,15 @@ def import_all_models():
                 except Exception as e:
                     logging.error(f"Failed to import model {full_module_path}: {e}")
 
+
+def async_sql_url(url: str) -> str:
+    """The connection string with the asyncpg driver, for PostgreSQL in any spelling."""
+    for prefix in ("postgresql+psycopg2://", "postgresql://", "postgres://"):
+        if url.startswith(prefix):
+            return "postgresql+asyncpg://" + url[len(prefix):]
+    return url
+
+
 # Import all models before creating engine
 import_all_models()
 
@@ -59,15 +68,7 @@ if is_testing:
         echo=False,
     )
 else:
-    sql_url = str(learnhouse_config.database_config.sql_connection_string)  # type: ignore
-
-    # Ensure we use the asyncpg driver for PostgreSQL
-    if sql_url.startswith("postgresql+psycopg2://"):
-        sql_url = sql_url.replace("postgresql+psycopg2://", "postgresql+asyncpg://", 1)
-    elif sql_url.startswith("postgresql://"):
-        sql_url = sql_url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    elif sql_url.startswith("postgres://"):
-        sql_url = sql_url.replace("postgres://", "postgresql+asyncpg://", 1)
+    sql_url = async_sql_url(str(learnhouse_config.database_config.sql_connection_string))  # type: ignore
 
     # PgBouncer/Supavisor in transaction pool mode recycles backend connections
     # between client requests, which breaks asyncpg's named prepared statements:
@@ -195,14 +196,8 @@ def _register_cache_invalidation_hooks():
         if session and target.slug:
             _ensure_set(session).add(target.slug)
 
-    def _orgconfig_changed(mapper, connection, target):
-        session = Session.object_session(target)
-        if not session or not target.org_id:
-            return
-        _ensure_org_config_ids(session).add(target.org_id)
-
-        # The org-by-slug cache carries the whole config blob, so a config write
-        # has to bust it too. The identity map is only a shortcut: a request that
+    def _add_org_slug(session, connection, org_id):
+        # The identity map is only a shortcut: a request that
         # updates OrganizationConfig without ever loading its Organization (the
         # org-policy endpoints do exactly that) gets a miss here, and a miss is a
         # None — not an exception. Falling back only on exception therefore left
@@ -212,14 +207,14 @@ def _register_cache_invalidation_hooks():
         slug = None
         try:
             key = sa_inspect(Organization).identity_key_from_primary_key(
-                (target.org_id,)
+                (org_id,)
             )
             org = session.identity_map.get(key)
             if org and org.slug:
                 slug = org.slug
         except Exception:
             logging.debug(
-                "Identity-map lookup failed for org_id=%s", target.org_id, exc_info=True
+                "Identity-map lookup failed for org_id=%s", org_id, exc_info=True
             )
 
         if slug is None:
@@ -227,15 +222,24 @@ def _register_cache_invalidation_hooks():
                 from sqlalchemy import text as sa_text
                 row = connection.execute(
                     sa_text("SELECT slug FROM organization WHERE id = :oid"),
-                    {"oid": target.org_id},
+                    {"oid": org_id},
                 ).first()
                 if row and row[0]:
                     slug = row[0]
             except Exception:
-                logging.debug("Could not look up org slug for config org_id=%s", target.org_id, exc_info=True)
+                logging.debug("Could not look up org slug for org_id=%s", org_id, exc_info=True)
 
         if slug:
             _ensure_set(session).add(slug)
+
+    def _orgconfig_changed(mapper, connection, target):
+        session = Session.object_session(target)
+        if not session or not target.org_id:
+            return
+        _ensure_org_config_ids(session).add(target.org_id)
+        # The org-by-slug cache carries the whole config blob, so a config write
+        # has to bust it too.
+        _add_org_slug(session, connection, target.org_id)
 
     sa_event.listen(OrganizationConfig, "after_insert", _orgconfig_changed)
     sa_event.listen(OrganizationConfig, "after_update", _orgconfig_changed)
@@ -255,26 +259,8 @@ def _register_cache_invalidation_hooks():
             return
         if target.course_uuid:
             _ensure_course_uuids(session).add(target.course_uuid)
-        if not target.org_id:
-            return
-        try:
-            key = sa_inspect(Organization).identity_key_from_primary_key(
-                (target.org_id,)
-            )
-            org = session.identity_map.get(key)
-            if org and org.slug:
-                _ensure_set(session).add(org.slug)
-        except Exception:
-            try:
-                from sqlalchemy import text as sa_text
-                row = connection.execute(
-                    sa_text("SELECT slug FROM organization WHERE id = :oid"),
-                    {"oid": target.org_id},
-                ).first()
-                if row and row[0]:
-                    _ensure_set(session).add(row[0])
-            except Exception:
-                logging.debug("Could not look up org slug for course org_id=%s", target.org_id, exc_info=True)
+        if target.org_id:
+            _add_org_slug(session, connection, target.org_id)
 
     sa_event.listen(Course, "after_insert", _course_changed)
     sa_event.listen(Course, "after_update", _course_changed)

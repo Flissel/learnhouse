@@ -14,7 +14,6 @@ import CourseStudio, { emptyCourseStudioModel } from './CourseStudio'
 import CourseOutline from './CourseOutline'
 import LearningPlayer, { emptyLearningPlayerModel } from './LearningPlayer'
 import LearningWorkspace from './LearningWorkspace'
-import SpaceRail from './SpaceRail'
 import StatusStrip from './StatusStrip'
 
 export type LearningShellState = 'ready' | 'loading' | 'empty' | 'error' | 'degraded'
@@ -84,9 +83,6 @@ export default function LearningShell({ orgslug, courses, state }: LearningShell
   const practice = usePracticeSession(selectedCourse?.id ?? null)
   const browserPractice = !learningActions.available
 
-  const learningHref = getUriWithOrg(orgslug, '/learning')
-  const coursesHref = getUriWithOrg(orgslug, '/courses')
-  const notesHref = getUriWithOrg(orgslug, '/learning/notizen')
   const courseHref = selectedCourse
     ? getUriWithOrg(orgslug, `/course/${selectedCourse.id.replace(/^course_/, '')}`)
     : null
@@ -143,8 +139,7 @@ export default function LearningShell({ orgslug, courses, state }: LearningShell
         ))}
       </div>
 
-      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 lg:grid-cols-[4.5rem_minmax(13rem,17rem)_minmax(0,1fr)_minmax(16rem,20rem)]">
-        <SpaceRail coursesHref={coursesHref} learningHref={learningHref} notesHref={notesHref} />
+      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(13rem,17rem)_minmax(0,1fr)_minmax(16rem,20rem)]">
         <CourseOutline
           courses={courses}
           onSelect={selectCourse}

@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Sequence
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
@@ -25,7 +25,13 @@ from src.db.resource_authors import (
 )
 from src.security.auth import resolve_acting_user_id
 from src.security.org_auth import is_org_member, require_org_membership
-from src.security.rbac import check_resource_access, AccessAction
+from src.security.rbac import (
+    AccessAction,
+    AccessContext,
+    check_resource_access,
+    preload_course_access,
+)
+from src.services.learning.sichtbarkeit import fuer_alle_lesbare
 from src.services.webhooks.dispatch import dispatch_webhooks
 
 
@@ -164,62 +170,136 @@ def _public_resource_dump(resource) -> dict:
     return resource.model_dump()
 
 
+async def _readable_courses(
+    request: Request, current_user, db_session: AsyncSession, courses: Sequence
+) -> list:
+    """The courses this caller may open, by the same check as the course page."""
+    await preload_course_access(request, db_session, current_user, courses)
+    readable = []
+    for course in courses:
+        try:
+            decision = await check_resource_access(
+                request, db_session, current_user, course.course_uuid, AccessAction.READ,
+                context=AccessContext.DASHBOARD, raise_on_deny=False,
+            )
+        except HTTPException:
+            # The provider's sign-in rules: the course is left out, the list does not fail.
+            continue
+        if decision.allowed:
+            readable.append(course)
+    return readable
+
+
+async def _shown_resources(
+    request: Request,
+    current_user,
+    db_session: AsyncSession,
+    content_rows: Sequence[FolderContent],
+    include_private: bool,
+    query: str = "",
+) -> dict[str, tuple[str, object]]:
+    """uuid -> (resource_type, resource) of what these rows show to the caller, batched per type.
+
+    Everything that lists or counts folder content goes through here, so a count never tells of an
+    entry the list leaves out. `query` narrows by name, before any access check.
+    """
+    registry = _resource_registry()
+    by_prefix: dict[str, set[str]] = {}
+    for row in content_rows:
+        for prefix in registry:
+            if row.resource_uuid.startswith(prefix):
+                by_prefix.setdefault(prefix, set()).add(row.resource_uuid)
+                break
+
+    shown: dict[str, tuple[str, object]] = {}
+    for prefix, uuids in by_prefix.items():
+        resource_type, model, uuid_field = registry[prefix]
+        resources = (
+            await db_session.execute(select(model).where(getattr(model, uuid_field).in_(uuids)))
+        ).scalars().all()
+        beyond_public: set[str] = set()
+        if resource_type == "courses" and not include_private:
+            # "alle" reaches past the provider's own members
+            beyond_public = await fuer_alle_lesbare(
+                db_session, resolve_acting_user_id(current_user), model.course_uuid.in_(uuids)
+            )
+        resources = [
+            r for r in resources
+            if (include_private or getattr(r, "public", False) or getattr(r, uuid_field) in beyond_public)
+            and query in (getattr(r, "name", None) or getattr(r, "title", "") or "").lower()
+        ]
+        if resource_type == "courses":
+            resources = await _readable_courses(request, current_user, db_session, resources)
+        for resource in resources:
+            shown[getattr(resource, uuid_field)] = (resource_type, resource)
+    return shown
+
+
+async def _total_items(
+    request: Request,
+    current_user,
+    db_session: AsyncSession,
+    folders: Sequence[Folder],
+    include_private: bool,
+) -> dict[int, int]:
+    """Per folder id the sub-folders and items the caller would find in it."""
+    totals = {folder.id: 0 for folder in folders}
+    if not totals:
+        return totals
+    subfolders = select(Folder.parent_folder_id).where(Folder.parent_folder_id.in_(totals))
+    if not include_private:
+        subfolders = subfolders.where(Folder.public == True)  # noqa: E712
+    for parent_id in (await db_session.execute(subfolders)).scalars():
+        totals[parent_id] += 1
+
+    rows = (
+        await db_session.execute(select(FolderContent).where(FolderContent.folder_id.in_(totals)))
+    ).scalars().all()
+    shown = await _shown_resources(request, current_user, db_session, rows, include_private)
+    for folder_id, _ in {(r.folder_id, r.resource_uuid) for r in rows if r.resource_uuid in shown}:
+        totals[folder_id] += 1
+    return totals
+
+
 async def _resolve_items(
+    request: Request,
+    current_user,
     db_session: AsyncSession,
     content_rows: list[FolderContent],
     include_private: bool,
     sort_mode: str = "manual",
 ) -> List[FolderContentItem]:
-    """Resolve FolderContent rows into typed items, batching per resource type.
+    """Resolve FolderContent rows into typed items.
 
     The resolved items are ordered by the org's sort mode, the same mode the
     sibling folders are ordered by — otherwise a folder's content would render
     in a different order than the dashboard shows.
     """
-    registry = _resource_registry()
-
-    by_prefix: dict[str, list[str]] = {}
-    position_map: dict[str, int] = {}
-    for row in content_rows:
-        position_map[row.resource_uuid] = row.position
-        for prefix in registry:
-            if row.resource_uuid.startswith(prefix):
-                by_prefix.setdefault(prefix, []).append(row.resource_uuid)
-                break
-
-    items: List[FolderContentItem] = []
-    for prefix, uuids in by_prefix.items():
-        resource_type, model, uuid_field = registry[prefix]
-        uuid_col = getattr(model, uuid_field)
-        rows = (
-            await db_session.execute(select(model).where(uuid_col.in_(uuids)))
-        ).scalars().all()
-        for resource in rows:
-            if not include_private and not getattr(resource, "public", False):
-                continue
-            r_uuid = getattr(resource, uuid_field)
-            items.append(
-                FolderContentItem(
-                    resource_uuid=r_uuid,
-                    resource_type=resource_type,
-                    position=position_map.get(r_uuid, 0),
-                    resource=_public_resource_dump(resource),
-                )
-            )
+    position_map = {row.resource_uuid: row.position for row in content_rows}
+    shown = await _shown_resources(request, current_user, db_session, content_rows, include_private)
+    items = [
+        FolderContentItem(
+            resource_uuid=r_uuid,
+            resource_type=resource_type,
+            position=position_map[r_uuid],
+            resource=_public_resource_dump(resource),
+        )
+        for r_uuid, (resource_type, resource) in shown.items()
+    ]
 
     return _sort_items(items, sort_mode)
 
 
-async def _build_breadcrumbs(db_session: AsyncSession, folder: Folder) -> List[FolderBreadcrumb]:
-    """Walk parent_folder_id up to the root."""
-    crumbs: List[FolderBreadcrumb] = []
+async def _folder_chain(db_session: AsyncSession, folder: Folder) -> List[Folder]:
+    """The folder and its ancestors, the outermost first."""
+    chain: List[Folder] = []
     current: Optional[Folder] = folder
     seen: set[int] = set()
     while current is not None:
         if current.id in seen:  # guard against cycles
             break
         seen.add(current.id)
-        crumbs.append(FolderBreadcrumb(folder_uuid=current.folder_uuid, name=current.name))
+        chain.append(current)
         if current.parent_folder_id is None:
             break
         current = (
@@ -227,71 +307,59 @@ async def _build_breadcrumbs(db_session: AsyncSession, folder: Folder) -> List[F
                 select(Folder).where(Folder.id == current.parent_folder_id)
             )
         ).scalars().first()
-    crumbs.reverse()
-    return crumbs
+    chain.reverse()
+    return chain
+
+
+async def _build_breadcrumbs(
+    db_session: AsyncSession, folder: Folder, include_private: bool = True
+) -> List[FolderBreadcrumb]:
+    """The way to the folder; without `include_private` only from below its nearest private ancestor."""
+    chain = await _folder_chain(db_session, folder)
+    if not include_private:
+        private = [i for i, ancestor in enumerate(chain[:-1]) if not ancestor.public]
+        chain = chain[private[-1] + 1:] if private else chain
+    return [FolderBreadcrumb(folder_uuid=f.folder_uuid, name=f.name) for f in chain]
 
 
 async def _folder_to_read(
+    request: Request,
+    current_user,
     db_session: AsyncSession,
     folder: Folder,
     include_private: bool,
-    with_children: bool = True,
 ) -> FolderRead:
-    from sqlalchemy import func
+    sort_mode = await _get_folders_sort_mode(db_session, folder.org_id)
+    sub_stmt = _apply_folder_sort(
+        select(Folder).where(Folder.parent_folder_id == folder.id), sort_mode
+    )
+    sub_rows = [
+        sub for sub in (await db_session.execute(sub_stmt)).scalars().all()
+        if include_private or sub.public
+    ]
+    # Sub-folders come without their children, but with the number their cards show.
+    totals = await _total_items(request, current_user, db_session, sub_rows, include_private)
+    subfolders = [
+        FolderRead(**sub.model_dump(), subfolders=[], items=[], breadcrumbs=[], total_items=totals[sub.id])
+        for sub in sub_rows
+    ]
 
-    subfolders: List[FolderRead] = []
-    items: List[FolderContentItem] = []
-    breadcrumbs: List[FolderBreadcrumb] = []
-
-    # Always compute a lightweight total count (sub-folders + leaf content) so
-    # cards show the right number even for nested folders rendered without
-    # their children loaded.
-    sub_count = (
+    content_rows = (
         await db_session.execute(
-            select(func.count()).select_from(Folder).where(Folder.parent_folder_id == folder.id)
+            select(FolderContent).where(FolderContent.folder_id == folder.id)
         )
-    ).scalar() or 0
-    content_count = (
-        await db_session.execute(
-            select(func.count()).select_from(FolderContent).where(FolderContent.folder_id == folder.id)
-        )
-    ).scalar() or 0
-    total_items = int(sub_count) + int(content_count)
-
-    if with_children:
-        sort_mode = await _get_folders_sort_mode(db_session, folder.org_id)
-        sub_stmt = _apply_folder_sort(
-            select(Folder).where(Folder.parent_folder_id == folder.id), sort_mode
-        )
-        sub_rows = (await db_session.execute(sub_stmt)).scalars().all()
-        for sub in sub_rows:
-            if not include_private and not sub.public:
-                continue
-            subfolders.append(
-                await _folder_to_read(db_session, sub, include_private, with_children=False)
-            )
-
-        content_rows = (
-            await db_session.execute(
-                select(FolderContent).where(FolderContent.folder_id == folder.id)
-            )
-        ).scalars().all()
-        items = await _resolve_items(
-            db_session, list(content_rows), include_private, sort_mode
-        )
-        breadcrumbs = await _build_breadcrumbs(db_session, folder)
+    ).scalars().all()
+    items = await _resolve_items(
+        request, current_user, db_session, list(content_rows), include_private, sort_mode
+    )
 
     return FolderRead(
         **folder.model_dump(),
         subfolders=subfolders,
         items=items,
-        breadcrumbs=breadcrumbs,
-        total_items=total_items,
+        breadcrumbs=await _build_breadcrumbs(db_session, folder, include_private),
+        total_items=len(subfolders) + len(items),
     )
-
-
-def _is_anonymous(current_user) -> bool:
-    return resolve_acting_user_id(current_user) == 0
 
 
 async def _may_see_private(current_user, org_id: int, db_session: AsyncSession) -> bool:
@@ -384,7 +452,7 @@ async def create_folder(
         data={"folder_uuid": folder.folder_uuid, "name": folder.name},
     )
 
-    return await _folder_to_read(db_session, folder, include_private=True)
+    return await _folder_to_read(request, current_user, db_session, folder, include_private=True)
 
 
 async def get_folder(
@@ -403,8 +471,8 @@ async def get_folder(
         request, db_session, current_user, folder.folder_uuid, AccessAction.READ
     )
 
-    include_private = not _is_anonymous(current_user)
-    return await _folder_to_read(db_session, folder, include_private=include_private)
+    include_private = await _may_see_private(current_user, folder.org_id, db_session)
+    return await _folder_to_read(request, current_user, db_session, folder, include_private=include_private)
 
 
 async def update_folder(
@@ -459,7 +527,7 @@ async def update_folder(
         data={"folder_uuid": folder.folder_uuid, "name": folder.name},
     )
 
-    return await _folder_to_read(db_session, folder, include_private=True)
+    return await _folder_to_read(request, current_user, db_session, folder, include_private=True)
 
 
 async def upload_folder_thumbnail(
@@ -499,7 +567,7 @@ async def upload_folder_thumbnail(
     db_session.add(folder)
     await db_session.commit()
     await db_session.refresh(folder)
-    return await _folder_to_read(db_session, folder, include_private=True)
+    return await _folder_to_read(request, current_user, db_session, folder, include_private=True)
 
 
 async def delete_folder(
@@ -575,7 +643,7 @@ async def get_folders(
     folders = (await db_session.execute(statement)).scalars().all()
 
     return [
-        await _folder_to_read(db_session, folder, include_private=include_private)
+        await _folder_to_read(request, current_user, db_session, folder, include_private=include_private)
         for folder in folders
     ]
 
@@ -656,6 +724,9 @@ async def reorder_folder_content(
     (courses, media, …). Position is derived from the array index — matching how
     `_sort_items` orders items by FolderContent.position in 'manual' mode (and
     uses it as the tiebreaker in every other mode). Admin only.
+
+    Entries that were not sent keep their order behind the others: the caller
+    sorts what the folder shows, and that need not be all it holds.
     """
     from src.db.organizations import Organization
     from src.services.orgs.orgs import rbac_check
@@ -695,6 +766,13 @@ async def reorder_folder_content(
 
     for index, resource_uuid in enumerate(resource_uuids):
         row = rows_by_uuid[resource_uuid]
+        row.position = index
+        db_session.add(row)
+    sent = set(resource_uuids)
+    unsent = sorted(
+        (row for row in rows if row.resource_uuid not in sent), key=lambda row: (row.position, row.id)
+    )
+    for index, row in enumerate(unsent, len(resource_uuids)):
         row.position = index
         db_session.add(row)
 
@@ -750,7 +828,7 @@ async def add_folder_content(
         await db_session.commit()
 
     await db_session.refresh(folder)
-    return await _folder_to_read(db_session, folder, include_private=True)
+    return await _folder_to_read(request, current_user, db_session, folder, include_private=True)
 
 
 async def remove_folder_content(
@@ -782,7 +860,7 @@ async def remove_folder_content(
         await db_session.delete(row)
     await db_session.commit()
     await db_session.refresh(folder)
-    return await _folder_to_read(db_session, folder, include_private=True)
+    return await _folder_to_read(request, current_user, db_session, folder, include_private=True)
 
 
 async def move_folder_content(
@@ -837,7 +915,7 @@ async def move_folder_content(
         db_session.add(row)
     await db_session.commit()
     await db_session.refresh(target)
-    return await _folder_to_read(db_session, target, include_private=True)
+    return await _folder_to_read(request, current_user, db_session, target, include_private=True)
 
 
 # ----------------------------------------------------------------------------
@@ -860,21 +938,28 @@ async def search_library(
     include_private = await _may_see_private(current_user, int(org_id), db_session)
     like = f"%{query.lower()}%"
 
-    # Cache folder paths (full breadcrumb chain) by folder id
-    path_cache: dict[int, list] = {}
+    # Cache folder chains (the folder and its ancestors) by folder id
+    chain_cache: dict[int, List[Folder]] = {}
 
-    async def folder_path(folder_id: Optional[int]) -> list:
+    async def folder_chain(folder_id: Optional[int]) -> List[Folder]:
         if folder_id is None:
             return []
-        if folder_id in path_cache:
-            return path_cache[folder_id]
-        fobj = (
-            await db_session.execute(select(Folder).where(Folder.id == folder_id))
-        ).scalars().first()
-        crumbs = await _build_breadcrumbs(db_session, fobj) if fobj else []
-        path = [c.model_dump() for c in crumbs]
-        path_cache[folder_id] = path
-        return path
+        if folder_id not in chain_cache:
+            fobj = (
+                await db_session.execute(select(Folder).where(Folder.id == folder_id))
+            ).scalars().first()
+            chain_cache[folder_id] = await _folder_chain(db_session, fobj) if fobj else []
+        return chain_cache[folder_id]
+
+    async def item_path(places: List[FolderContent]) -> list:
+        """The first place the caller may know of: all of its folders are public, or it is the root."""
+        for place in places:
+            chain = await folder_chain(place.folder_id)
+            if include_private or all(f.public for f in chain):
+                return [
+                    FolderBreadcrumb(folder_uuid=f.folder_uuid, name=f.name).model_dump() for f in chain
+                ]
+        return []
 
     # --- Folders matching by name ---
     fstmt = select(Folder).where(
@@ -885,62 +970,37 @@ async def search_library(
         fstmt = fstmt.where(Folder.public == True)  # noqa: E712
     folder_rows = (await db_session.execute(fstmt)).scalars().all()
 
+    totals = await _total_items(request, current_user, db_session, folder_rows, include_private)
     folder_results = []
     for f in folder_rows:
-        crumbs = await _build_breadcrumbs(db_session, f)
+        crumbs = await _build_breadcrumbs(db_session, f, include_private)
         d = f.model_dump()
         # parent path = breadcrumb chain excluding the folder itself
         d["path"] = [c.model_dump() for c in crumbs[:-1]]
-        # lightweight count
-        sub_c = (await db_session.execute(
-            select(func.count()).select_from(Folder).where(Folder.parent_folder_id == f.id)
-        )).scalar() or 0
-        cont_c = (await db_session.execute(
-            select(func.count()).select_from(FolderContent).where(FolderContent.folder_id == f.id)
-        )).scalar() or 0
-        d["total_items"] = int(sub_c) + int(cont_c)
+        d["total_items"] = totals[f.id]
         folder_results.append(d)
 
     # --- Content items matching by resource name (any folder, any depth + root) ---
-    registry = _resource_registry()
     rows = (await db_session.execute(
         select(FolderContent).where(FolderContent.org_id == int(org_id))
     )).scalars().all()
-
-    by_prefix: dict[str, list] = {}
+    places: dict[str, List[FolderContent]] = {}
     for r in rows:
-        for prefix in registry:
-            if r.resource_uuid.startswith(prefix):
-                by_prefix.setdefault(prefix, []).append(r)
-                break
+        places.setdefault(r.resource_uuid, []).append(r)
 
-    items: list = []
-    seen: set[str] = set()
-    for prefix, rrows in by_prefix.items():
-        rtype, model, uuid_field = registry[prefix]
-        uuid_col = getattr(model, uuid_field)
-        uuids = list({r.resource_uuid for r in rrows})
-        resources = (await db_session.execute(select(model).where(uuid_col.in_(uuids)))).scalars().all()
-        rmap = {getattr(x, uuid_field): x for x in resources}
-        for r in rrows:
-            if r.resource_uuid in seen:
-                continue
-            res = rmap.get(r.resource_uuid)
-            if not res:
-                continue
-            if not include_private and not getattr(res, "public", False):
-                continue
-            name = (getattr(res, "name", None) or getattr(res, "title", "") or "")
-            if query.lower() not in name.lower():
-                continue
-            seen.add(r.resource_uuid)
-            items.append({
-                "resource_uuid": r.resource_uuid,
-                "resource_type": rtype,
-                "position": r.position,
-                "resource": _public_resource_dump(res),
-                "path": await folder_path(r.folder_id),
-            })
+    shown = await _shown_resources(
+        request, current_user, db_session, rows, include_private, query=query.lower()
+    )
+    items = [
+        {
+            "resource_uuid": r_uuid,
+            "resource_type": rtype,
+            "position": places[r_uuid][0].position,
+            "resource": _public_resource_dump(res),
+            "path": await item_path(places[r_uuid]),
+        }
+        for r_uuid, (rtype, res) in shown.items()
+    ]
 
     return {"folders": folder_results, "items": items}
 
@@ -967,7 +1027,7 @@ async def get_org_root_items(
     ).scalars().all()
     sort_mode = await _get_folders_sort_mode(db_session, int(org_id))
     return await _resolve_items(
-        db_session, list(content_rows), include_private=include_private, sort_mode=sort_mode
+        request, current_user, db_session, list(content_rows), include_private, sort_mode
     )
 
 

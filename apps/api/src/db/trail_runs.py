@@ -23,8 +23,8 @@ class TrailRun(SQLModel, table=True):
     # does a check-then-insert (select existing, else create), which races
     # under concurrent requests (e.g. double-clicking "enroll"), producing
     # duplicate runs that corrupt progress display and make .first() lookups
-    # nondeterministic. The DB constraint closes that window. (Requires a
-    # matching migration to apply to the live DB.)
+    # nondeterministic. The DB constraint closes that window. (Existing
+    # databases get it with migration d7b3a95c2e18.)
     __table_args__ = (
         UniqueConstraint(
             "trail_id", "course_id", "user_id", name="uq_trailrun_trail_course_user"

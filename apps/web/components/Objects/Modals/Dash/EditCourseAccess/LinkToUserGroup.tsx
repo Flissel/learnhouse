@@ -5,6 +5,7 @@ import { useOrg } from '@components/Contexts/OrgContext';
 import { getUriWithOrg } from '@services/config/config';
 import { getUserGroups, linkResourcesToUserGroup } from '@services/usergroups/usergroups';
 import { Info } from 'lucide-react';
+import { detailText } from '@services/utils/ts/requests';
 import Link from 'next/link';
 import React, { useEffect } from 'react'
 import toast from 'react-hot-toast';
@@ -44,7 +45,7 @@ function LinkToUserGroup(props: LinkToUserGroupProps) {
             queryClient.invalidateQueries({ queryKey: queryKeys.courseUsergroups.resources(courseStructure.course_uuid, org.id) })
         }
         else {
-            toast.error(t('dashboard.courses.access.usergroups.toasts.link_error', { status: res.status, detail: res.data.detail }))
+            toast.error(t('dashboard.courses.access.usergroups.toasts.link_error', { status: res.status, detail: detailText(res.data?.detail) ?? res.HTTPmessage }))
         }
     }
 

@@ -473,6 +473,7 @@ class TestDashboardContext:
         checker._check_usergroup_membership = AsyncMock(
             return_value=overrides.get("usergroup", False)
         )
+        checker._is_open_to_all_members = AsyncMock(return_value=False)
         return checker
 
     @pytest.mark.asyncio

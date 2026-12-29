@@ -1,6 +1,4 @@
 'use client'
-import CreateCourseModal from '@components/Objects/Modals/Course/Create/CreateCourse'
-import Modal from '@components/Objects/StyledElements/Modal/Modal'
 import React, { useState, useMemo, useEffect } from 'react'
 import { useSearchParams } from 'next/navigation'
 import GeneralWrapperStyled from '@components/Objects/StyledElements/Wrappers/GeneralWrapper'
@@ -19,6 +17,10 @@ import { useLHSession } from '@components/Contexts/LHSessionContext'
 import { searchMatchesAny } from '@/lib/search/normalize'
 import { getUserGroups, getUserGroupResources } from '@services/usergroups/usergroups'
 import { useCourses } from '@/hooks/queries/useCourses'
+import { useKursuebersicht } from '@/hooks/queries/useKursuebersicht'
+import { giltAlterKatalog } from '@/lib/learning/kursliste'
+import KursListe from '@components/Learning/KursListe'
+import NeuerKurs from '@components/Learning/NeuerKurs'
 import { useLHAnalytics, AnalyticsEvent } from '@services/analytics'
 import CatalogPagination, { useCatalogPagination } from '@components/Objects/Catalog/CatalogPagination'
 import { asArray } from '@services/utils/ts/requests'
@@ -27,12 +29,32 @@ interface CourseProps {
   orgslug: string
 }
 
-function Courses(props: CourseProps) {
-  const { t } = useTranslation()
-  const orgslug = props.orgslug
+interface KatalogProps extends CourseProps {
+  newCourseModal: boolean
+  setNewCourseModal: (_open: boolean) => void
+}
+
+/** Signed-in people get the one course list; everybody else keeps the public catalogue. */
+function Courses({ orgslug }: CourseProps) {
   const searchParams = useSearchParams()
-  const isCreatingCourse = searchParams.get('new') ? true : false
-  const [newCourseModal, setNewCourseModal] = React.useState(isCreatingCourse)
+  const [newCourseModal, setNewCourseModal] = useState(searchParams.get('new') ? true : false)
+  const { zustand } = useKursuebersicht()
+
+  if (giltAlterKatalog(zustand)) {
+    return <Katalog newCourseModal={newCourseModal} orgslug={orgslug} setNewCourseModal={setNewCourseModal} />
+  }
+  return (
+    <FeatureGate feature="courses" orgslug={orgslug} context="public">
+      <KursListe
+        neuerKurs={<NeuerKurs offen={newCourseModal} onOffen={setNewCourseModal} orgslug={orgslug} />}
+        orgslug={orgslug}
+      />
+    </FeatureGate>
+  )
+}
+
+function Katalog({ orgslug, newCourseModal, setNewCourseModal }: KatalogProps) {
+  const { t } = useTranslation()
   const { isAdmin: isUserAdmin } = useAdminStatus()
   const org = useOrg() as any
   const session = useLHSession() as any
@@ -143,10 +165,6 @@ function Courses(props: CourseProps) {
     resetPage()
   }, [searchQuery, selectedUsergroupId, resetPage])
 
-  async function closeNewCourseModal() {
-    setNewCourseModal(false)
-  }
-
   if (coursesLoading && !coursesData) {
     return (
       <div className="w-full animate-pulse">
@@ -186,32 +204,7 @@ function Courses(props: CourseProps) {
         <div className="flex flex-col space-y-2 mb-2">
           <div className="flex items-center justify-between">
             <TypeOfContentTitle title={t('courses.courses')} type="cou" />
-            <AuthenticatedClientElement
-              checkMethod="roles"
-              action="create"
-              ressourceType="courses"
-              orgId={org?.id}
-            >
-              <Modal
-                isDialogOpen={newCourseModal}
-                onOpenChange={setNewCourseModal}
-                minHeight="md"
-                minWidth="lg"
-                dialogContent={
-                  <CreateCourseModal
-                    closeModal={closeNewCourseModal}
-                    orgslug={orgslug}
-                  />
-                }
-                dialogTitle={t('courses.create_course')}
-                dialogDescription={t('courses.create_new_course')}
-                dialogTrigger={
-                  <button>
-                    <NewCourseButton />
-                  </button>
-                }
-              />
-            </AuthenticatedClientElement>
+            <NeuerKurs offen={newCourseModal} onOffen={setNewCourseModal} orgslug={orgslug} />
           </div>
 
           {/* Search and Usergroup Filter */}

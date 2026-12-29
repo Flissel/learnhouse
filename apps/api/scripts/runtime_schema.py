@@ -28,7 +28,10 @@ def _load_all_models() -> None:
 
 
 def _sync_url(url: str) -> str:
-    return url.replace("postgresql+asyncpg://", "postgresql://", 1)
+    for anfang in ("postgresql+asyncpg://", "postgres://"):
+        if url.startswith(anfang):
+            return "postgresql://" + url[len(anfang):]
+    return url
 
 
 def _alembic_config(database_url: str) -> Config:

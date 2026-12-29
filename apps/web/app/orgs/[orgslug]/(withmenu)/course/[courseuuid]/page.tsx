@@ -52,7 +52,7 @@ export async function generateMetadata(props: MetadataProps): Promise<Metadata> 
     : null
   const defaultImage = course_meta?.thumbnail_image
     ? getCourseThumbnailMediaDirectory(
-        org?.org_uuid,
+        course_meta?.org_uuid ?? org?.org_uuid,
         course_meta?.course_uuid,
         course_meta?.thumbnail_image
       )

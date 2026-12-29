@@ -8,7 +8,6 @@ const learningRoot = resolve(webRoot, "components", "Learning");
 const expectedFiles = [
   resolve(webRoot, "app", "orgs", "[orgslug]", "(withmenu)", "learning", "page.tsx"),
   resolve(learningRoot, "LearningShell.tsx"),
-  resolve(learningRoot, "SpaceRail.tsx"),
   resolve(learningRoot, "CourseOutline.tsx"),
   resolve(learningRoot, "LearningWorkspace.tsx"),
   resolve(learningRoot, "AgentPanel.tsx"),
@@ -27,7 +26,7 @@ describe("VibeMind learning workspace module boundary", () => {
     const route = readFileSync(expectedFiles[0], "utf8");
 
     expect(route).toContain("LearningShell");
-    expect(route).toContain("useCourses");
+    expect(route).toContain("useKursuebersicht");
   });
 
   test("keeps the permanent status strip clear of outer footer chrome", () => {

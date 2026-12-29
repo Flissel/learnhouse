@@ -191,6 +191,21 @@ export const apiFetch = async (url: string, token?: string) => {
   return errorHandling(request)
 }
 
+/**
+ * Only treat a 401 as an EXPIRED session (→ force login) when the user
+ * actually had one. An anonymous visitor on public content legitimately gets
+ * 401s from auth-required endpoints (progress, enrollment, …) and must NOT be
+ * redirected to login.
+ */
+export function reportExpiredSession(status: number): void {
+  if (typeof window !== 'undefined' && status === 401 && hasSessionMarker()) {
+    dispatchAuthExpired({
+      callbackUrl: window.location.pathname.startsWith('/admin') ? '/admin/login' : '/login',
+      reason: 'api_401',
+    })
+  }
+}
+
 export const errorHandling = async (res: any) => {
   if (!res.ok) {
     let detail: any = res.statusText
@@ -211,19 +226,17 @@ export const errorHandling = async (res: any) => {
     const error: any = new Error(message)
     error.status = res.status
     error.detail = detail
-    // Only treat a 401 as an EXPIRED session (→ force login) when the user
-    // actually had one. An anonymous visitor on public content legitimately gets
-    // 401s from auth-required endpoints (progress, enrollment, …) and must NOT be
-    // redirected to login.
-    if (typeof window !== 'undefined' && res.status === 401 && hasSessionMarker()) {
-      dispatchAuthExpired({
-        callbackUrl: window.location.pathname.startsWith('/admin') ? '/admin/login' : '/login',
-        reason: 'api_401',
-      })
-    }
+    reportExpiredSession(res.status)
     throw error
   }
   return res.json()
+}
+
+/** The readable part of a refusal's `detail`: a text, an object with a `message`, or a list of field errors. */
+export function detailText(detail: unknown): string | undefined {
+  if (typeof detail === 'string') return detail || undefined
+  if (Array.isArray(detail)) return detail.map((entry) => detailText(entry?.msg)).filter(Boolean).join(', ') || undefined
+  return typeof detail === 'object' && detail !== null && 'message' in detail ? detailText(detail.message) : undefined
 }
 
 type CustomResponseTyping = {

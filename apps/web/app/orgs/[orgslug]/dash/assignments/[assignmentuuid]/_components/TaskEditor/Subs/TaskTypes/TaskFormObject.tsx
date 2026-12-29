@@ -267,8 +267,8 @@ function TaskFormObject({ view, assignmentTaskUUID, user_id, onGraded }: TaskFor
             // learner already saved. Patching (rather than invalidating) is what
             // makes this safe on the ~1s silent auto-save path.
             if (res.data) {
-                queryClient.setQueryData(
-                    queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid),
+                queryClient.setQueriesData(
+                    { queryKey: queryKeys.assignments.taskSubmission(assignment.assignment_object.assignment_uuid) },
                     (prev: any) => (prev ? { ...prev, [assignmentTaskUUID]: res.data } : prev)
                 );
             }

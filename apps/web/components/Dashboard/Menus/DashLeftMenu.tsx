@@ -51,7 +51,7 @@ import { usePathname } from 'next/navigation'
 import React, { useEffect, useState } from 'react'
 import UserAvatar from '../../Objects/UserAvatar'
 import AdminAuthorization from '@components/Security/AdminAuthorization'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import { getUriWithOrg, getAPIUrl, getMainDomainUri, isMultiOrgModeEnabled } from '@services/config/config'
 import { useTranslation } from 'react-i18next'
 import { changeLanguage } from '@/lib/i18n'
@@ -129,15 +129,16 @@ function DashLeftMenu() {
   const access_token = session?.data?.tokens?.access_token
 
   // Fetch recent courses
+  const person = usePerson()
   const { data: coursesData } = useQuery({
-    queryKey: [...queryKeys.courses.list(org?.slug || ''), 'recent', 8],
+    queryKey: [...queryKeys.courses.list(org?.slug || ''), 'recent', 8, person],
     queryFn: async () => {
       const url = `${getAPIUrl()}courses/org_slug/${org.slug}/page/1/limit/8`
       const res = await fetch(url, RequestBodyWithAuthHeader('GET', null, null, access_token))
       if (!res.ok) throw new Error('Failed to fetch courses')
       return res.json()
     },
-    enabled: !!org?.slug,
+    enabled: !!org?.slug && person !== undefined,
     staleTime: 60_000,
   })
   const recentCourses = coursesData?.slice(0, 8) || []

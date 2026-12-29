@@ -23,7 +23,7 @@ export async function generateMetadata(props: MetadataProps): Promise<Metadata> 
       revalidate: 120,
       tags: ['organizations'],
     }),
-    getCourseMetadata(params.courseuuid, { revalidate: 120, tags: ['courses'] }, access_token || null, { slim: true }),
+    getCourseMetadata(params.courseuuid, { revalidate: 120, tags: ['courses'] }, access_token || null, { slim: true }).catch(() => null),
     getActivityWithAuthHeader(
       params.activityid,
       { revalidate: 120, tags: ['activities'] },
@@ -31,10 +31,18 @@ export async function generateMetadata(props: MetadataProps): Promise<Metadata> 
     ),
   ])
 
+  // Without this the page itself, which says why the course is not there, would not show.
+  if (!course_meta) {
+    return {
+      title: `Course — ${org?.name || 'LearnHouse'}`,
+      description: 'View this course on LearnHouse',
+    }
+  }
+
   // Check if this is the course end page
   const isCourseEnd = params.activityid === 'end';
   const seoConfig = getOrgSeoConfig(org)
-  const rawTitle = isCourseEnd ? `Congratulations — ${course_meta.name} Course` : `${activity.name} — ${course_meta.name} Course`
+  const rawTitle = isCourseEnd ? `Congratulations — ${course_meta.name} Course` : [activity?.name, `${course_meta.name} Course`].filter(Boolean).join(' — ')
   const pageTitle = seoConfig.default_meta_title_suffix ? `${rawTitle}${seoConfig.default_meta_title_suffix}` : rawTitle
 
   const orgOgImageUrl = seoConfig.default_og_image
@@ -42,7 +50,7 @@ export async function generateMetadata(props: MetadataProps): Promise<Metadata> 
     : null
   const imageUrl = course_meta?.thumbnail_image
     ? getCourseThumbnailMediaDirectory(
-        org?.org_uuid,
+        course_meta?.org_uuid ?? org?.org_uuid,
         course_meta?.course_uuid,
         course_meta?.thumbnail_image
       )

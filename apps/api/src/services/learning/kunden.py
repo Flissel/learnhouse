@@ -1,9 +1,9 @@
 """Customers of the learning platform: one usergroup per customer in the one organisation.
 
 LearnHouse OSS serves a single organisation (separate organisations per customer are an
-Enterprise feature), so a customer is a usergroup: its courses are private and linked to
-the group, which makes them visible to the group's members only, and its invite code puts
-whoever signs up with it straight into the group.
+Enterprise feature), so a customer is a usergroup: its courses are private, restricted
+(„bestimmte“) and linked to the group, which makes them visible to the group's members only,
+and its invite code puts whoever signs up with it straight into the group.
 """
 
 from __future__ import annotations
@@ -20,8 +20,12 @@ from src.db.usergroup_resources import UserGroupResource
 from src.db.usergroup_user import UserGroupUser
 from src.db.usergroups import UserGroup, UserGroupCreate
 from src.db.users import PublicUser
+from src.security.org_auth import require_org_membership
+from src.security.rbac import AccessAction, check_resource_access, forget_access_answers
+from src.services.learning.austritt import anbieter_sperren
+from src.services.learning.sichtbarkeit import SICHT_BESTIMMTE, sicht_setzen
 from src.services.orgs.invites import create_invite_code
-from src.services.users.usergroups import add_resources_to_usergroup, create_usergroup
+from src.services.users.usergroups import create_usergroup, rbac_check
 
 DESCRIPTION_PREFIX = "Kunde: "
 
@@ -50,24 +54,44 @@ async def create_customer(
     name: str,
     courses: list[Course],
 ) -> CustomerRead:
-    group = await create_usergroup(
-        request, db_session, owner,
-        UserGroupCreate(name=name, description=DESCRIPTION_PREFIX + name, org_id=org_id),
-    )
-    for course in courses:
-        # Linked and private: only the customer's members see it (admins always do).
-        course.public = False
-        db_session.add(course)
-    await db_session.commit()
-    await add_resources_to_usergroup(
-        request, db_session, owner, group.id, ",".join(c.course_uuid for c in courses)
-    )
+    """Who may do this is the caller's check; it is repeated here once the provider is locked."""
+    kurse = {c.course_uuid: c.id for c in courses}
+
+    async def beschraenken() -> None:
+        # Provider, visibility, course: the order of ``sichtbarkeit_aendern``.
+        await anbieter_sperren(db_session, org_id)
+        forget_access_answers(request)
+        await require_org_membership(owner.id, org_id, db_session)
+        await rbac_check(request, "usergroup_X", owner, "create", db_session, org_id=org_id)
+        for uuid in kurse:
+            await check_resource_access(request, db_session, owner, uuid, AccessAction.UPDATE)
+        for uuid in sorted(kurse):
+            await sicht_setzen(db_session, kurse[uuid], SICHT_BESTIMMTE, owner.id)
+        gesperrt = await db_session.execute(
+            select(Course).where(Course.id.in_(kurse.values())).order_by(Course.id)
+            .with_for_update().execution_options(populate_existing=True)
+        )
+        for course in gesperrt.scalars():
+            course.public = False
+
+    # Linked, restricted and private, all in the commit of the group: only the customer's members see
+    # the courses (admins always do). Without the group, every member of the provider would.
+    try:
+        group = await create_usergroup(
+            request, db_session, owner,
+            UserGroupCreate(name=name, description=DESCRIPTION_PREFIX + name, org_id=org_id),
+            resource_uuids=list(kurse),
+            before_writing=beschraenken,
+        )
+    except Exception:
+        await db_session.rollback()
+        raise
     invite = await create_invite_code(request, org_id, owner, db_session, group.id)
     code = invite["invite_code"]
     return CustomerRead(
         usergroup_uuid=group.usergroup_uuid,
         name=group.name,
-        courses=[c.course_uuid for c in courses],
+        courses=list(kurse),
         members=0,
         invite_code=code,
         signup_path=f"/signup?inviteCode={code}",

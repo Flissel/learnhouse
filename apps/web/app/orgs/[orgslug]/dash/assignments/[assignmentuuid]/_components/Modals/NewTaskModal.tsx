@@ -1,5 +1,5 @@
 import { useAssignmentsTaskDispatch } from '@components/Contexts/Assignments/AssignmentsTaskContext';
-import { useLHSession } from '@components/Contexts/LHSessionContext';
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext';
 import { createAssignmentTask } from '@services/courses/assignments'
 import {
   Code,
@@ -97,6 +97,7 @@ function NewTaskModal({ closeModal, assignment_uuid }: any) {
   const { t } = useTranslation()
   const session = useLHSession() as any;
   const access_token = session?.data?.tokens?.access_token;
+  const person = usePerson();
   const assignmentTaskStateHook = useAssignmentsTaskDispatch() as any
   const queryClient = useQueryClient()
   const { track } = useLHAnalytics('dashboard')
@@ -123,7 +124,7 @@ function NewTaskModal({ closeModal, assignment_uuid }: any) {
       contents: {},
       max_grade_value: 100,
     }
-    const existingTasks = queryClient.getQueryData<any[]>(queryKeys.assignments.tasks(assignment_uuid))
+    const existingTasks = queryClient.getQueryData<any[]>(queryKeys.assignments.tasks(assignment_uuid, person))
     const res = await createAssignmentTask(task_object, assignment_uuid, access_token)
     toast.success(t('dashboard.assignments.editor.toasts.task_created'))
     track(AnalyticsEvent.AssignmentTaskCreated, {

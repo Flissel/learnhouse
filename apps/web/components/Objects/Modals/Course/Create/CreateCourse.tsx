@@ -12,11 +12,12 @@ import { createChapter } from '@services/courses/chapters'
 import { getOrganizationContextInfoWithoutCredentials } from '@services/organizations/orgs'
 import React, { useEffect } from 'react'
 import { BarLoader } from 'react-spinners'
-import { revalidateTags } from '@services/utils/ts/requests'
+import { detailText, revalidateTags } from '@services/utils/ts/requests'
 import { useRouter } from 'next/navigation'
 import { useQueryClient } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
 import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useOrg } from '@components/Contexts/OrgContext'
 import toast from 'react-hot-toast'
 import { useFormik } from 'formik'
 import * as Yup from 'yup'
@@ -27,6 +28,7 @@ import FormTagInput from "@components/Objects/StyledElements/Form/TagInput"
 import { useTranslation } from "react-i18next"
 import { useLHAnalytics, AnalyticsEvent } from '@services/analytics'
 import { useUpgradeModal } from '@components/Dashboard/Shared/PlanRestricted/UpgradeModalContext'
+import { SICHT_TEXT } from '@/services/learning/verwaltung'
 
 const _validationSchema = Yup.object().shape({
   name: Yup.string()
@@ -36,7 +38,6 @@ const _validationSchema = Yup.object().shape({
     .max(1000, 'Must be 1000 characters or less'),
   learnings: Yup.string(),
   tags: Yup.string(),
-  visibility: Yup.boolean(),
   thumbnail: Yup.mixed().nullable()
 })
 
@@ -46,6 +47,8 @@ function CreateCourseModal({ closeModal, orgslug }: any) {
   const router = useRouter()
   const session = useLHSession() as any
   const queryClient = useQueryClient()
+  // The demo's courses cannot be opened to all.
+  const demo = Boolean((useOrg() as { is_demo?: boolean } | null)?.is_demo)
   const [orgId, setOrgId] = React.useState(null) as any
   const [showUnsplashPicker, setShowUnsplashPicker] = React.useState(false)
   const [isUploading, setIsUploading] = React.useState(false)
@@ -61,7 +64,6 @@ function CreateCourseModal({ closeModal, orgslug }: any) {
       .max(1000, 'Must be 1000 characters or less'),
     learnings: Yup.string(),
     tags: Yup.string(),
-    visibility: Yup.boolean(),
     thumbnail: Yup.mixed().nullable()
   })
 
@@ -70,7 +72,7 @@ function CreateCourseModal({ closeModal, orgslug }: any) {
       name: '',
       description: '',
       learnings: '',
-      visibility: true,
+      sichtbarkeit: demo ? 'bestimmte' : 'alle',
       tags: '',
       thumbnail: null
     },
@@ -86,7 +88,7 @@ function CreateCourseModal({ closeModal, orgslug }: any) {
             description: values.description,
             learnings: values.learnings,
             tags: values.tags,
-            visibility: values.visibility
+            sichtbarkeit: values.sichtbarkeit
           },
           values.thumbnail,
           session.data?.tokens?.access_token
@@ -100,7 +102,7 @@ function CreateCourseModal({ closeModal, orgslug }: any) {
                 ? 'unsplash'
                 : 'upload'
               : 'none',
-            visibility: values.visibility ? 'public' : 'private',
+            visibility: values.sichtbarkeit,
             has_learnings: !!values.learnings?.trim(),
           })
           // Create a default first chapter so the new course isn't empty.
@@ -134,18 +136,12 @@ function CreateCourseModal({ closeModal, orgslug }: any) {
           router.push(`/dash/courses/course/${courseId}/content?new_activity=1`)
         } else {
           toast.dismiss(toast_loading)
-          const detail = typeof res.data?.detail === 'string' ? res.data.detail : ''
           // A free org that has hit its course limit gets a contextual upgrade
           // paywall at the moment of value, instead of a dead-end error toast.
           if (handlePlanLimit(res, { source: 'course_create', feature: 'courses', requiredPlan: 'standard' })) {
             closeModal()
           } else {
-            const errorMessage = detail
-              ? detail
-              : Array.isArray(res.data?.detail)
-                ? res.data.detail.map((e: any) => e.msg).join(', ')
-                : t('courses.failed_to_create_course')
-            toast.error(errorMessage)
+            toast.error(detailText(res.data?.detail) ?? t('courses.failed_to_create_course'))
           }
         }
       } catch (_error) {
@@ -341,23 +337,24 @@ function CreateCourseModal({ closeModal, orgslug }: any) {
 				/>
 			</FormField>
 
-      <FormField name="visibility">
+      <FormField name="sichtbarkeit">
         <FormLabelAndMessage
           label={t('courses.course_visibility')}
-          message={formik.errors.visibility}
+          message={formik.errors.sichtbarkeit}
         />
         <Select
-          value={formik.values.visibility.toString()}
-          onValueChange={(value) => formik.setFieldValue('visibility', value === 'true')}
+          value={formik.values.sichtbarkeit}
+          onValueChange={(value) => formik.setFieldValue('sichtbarkeit', value)}
         >
           <SelectTrigger>
             <SelectValue placeholder={t('courses.select_visibility')} />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="true">{t('courses.public')} ({t('courses.public_desc')})</SelectItem>
-            <SelectItem value="false">{t('courses.private')} ({t('courses.private_desc')})</SelectItem>
+            {demo ? null : <SelectItem value="alle">{SICHT_TEXT.alle}</SelectItem>}
+            <SelectItem value="bestimmte">{SICHT_TEXT.bestimmte}</SelectItem>
           </SelectContent>
         </Select>
+        <p className="mt-1 text-sm text-gray-500">Sichtbar wird der Kurs erst, wenn Sie ihn veröffentlichen.</p>
       </FormField>
 
       <div className="flex justify-end mt-6">

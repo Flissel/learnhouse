@@ -21,6 +21,7 @@ from src.db.users import PublicUser, User
 from src.services.learning.person_token import _ACTOR
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._:-]")
+_ALTE_KENNUNG = re.compile(r"lh-[0-9]+-(user_.+)")  # what learner_id makes
 
 
 class KennungVergeben(Exception):
@@ -82,6 +83,17 @@ async def person_zu_actor(db: AsyncSession, actor_id: str) -> User | None:
             )
         )
     ).scalars().first()
+
+
+async def konto_zu_alter_kennung(db: AsyncSession, actor_id: str) -> int | None:
+    """The account an id of the former formula was made from, if exactly one has its ``user_uuid``.
+
+    Only for ids nobody has stored: a stored id may have been given to another account."""
+    treffer = _ALTE_KENNUNG.fullmatch(actor_id)
+    if treffer is None:
+        return None
+    konten = (await db.execute(select(User.id).where(User.user_uuid == treffer[1]).limit(2))).scalars().all()
+    return konten[0] if len(konten) == 1 else None
 
 
 async def zuordnung_setzen(db: AsyncSession, user_id: int, actor_id: str) -> LearningPerson:

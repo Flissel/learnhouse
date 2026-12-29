@@ -1685,6 +1685,29 @@ class TestCreateAssignmentSubmission:
             )
         assert result.submission_status == AssignmentUserSubmissionStatus.SUBMITTED
 
+    async def test_step_goes_to_the_run_at_the_courses_provider(
+        self, mock_request, db, other_org, admin_user, assignment, course, activity
+    ):
+        """An older run of the same course sits in the person's trail at another provider."""
+        now = str(datetime.now())
+        for nr, org_id in ((71, other_org.id), (72, course.org_id)):
+            db.add(Trail(id=nr, org_id=org_id, user_id=admin_user.id, trail_uuid=f"trail_{nr}",
+                         creation_date=now, update_date=now))
+        await db.commit()
+        for nr, trail_id in ((1, 71), (2, 72)):
+            db.add(TrailRun(id=nr, trail_id=trail_id, course_id=course.id, org_id=course.org_id,
+                            user_id=admin_user.id, creation_date=now, update_date=now))
+        await db.commit()
+
+        with patch(_PATCH_RBAC, new_callable=AsyncMock), \
+             patch(_PATCH_CERT, new_callable=AsyncMock), \
+             patch(_PATCH_TRACK, new_callable=AsyncMock), \
+             patch(_PATCH_DISPATCH, new_callable=AsyncMock):
+            await create_assignment_submission(mock_request, assignment.assignment_uuid, admin_user, db)
+
+        steps = (await db.execute(select(TrailStep.trailrun_id, TrailStep.trail_id))).all()
+        assert steps == [(2, 72)]
+
     async def test_auto_grading_path(
         self, mock_request, db, admin_user, assignment, course, activity, assignment_task
     ):

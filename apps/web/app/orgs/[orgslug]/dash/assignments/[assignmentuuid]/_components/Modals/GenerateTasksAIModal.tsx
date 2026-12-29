@@ -4,7 +4,7 @@ import React from 'react'
 import toast from 'react-hot-toast'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, CircleNotch, Clock, ClockCounterClockwise, FileArrowUp, Hash, ListChecks, PencilSimple, Plus, Sparkle, TextT, Trash, X, type Icon as PhosphorIcon } from '@phosphor-icons/react'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import { useOrg } from '@components/Contexts/OrgContext'
 import { queryKeys } from '@/lib/query/keys'
 import { getAPIUrl } from '@services/config/config'
@@ -99,11 +99,12 @@ function GenerateTasksAIModal({
   // Resolve the assignment's course_uuid (used to ground the generation).
   // Shares react-query cache with AssignmentProvider so this is usually a
   // cache hit — no extra round trip.
+  const person = usePerson()
   const { data: assignment } = useQuery({
-    queryKey: queryKeys.assignments.detail(assignment_uuid),
+    queryKey: queryKeys.assignments.detail(assignment_uuid, person),
     queryFn: () =>
       apiFetch(`${getAPIUrl()}assignments/${assignment_uuid}`, access_token),
-    enabled: !!(assignment_uuid && access_token),
+    enabled: !!(assignment_uuid && access_token) && person !== undefined,
     staleTime: 60_000,
   })
   const course_uuid: string | undefined = assignment?.course_uuid

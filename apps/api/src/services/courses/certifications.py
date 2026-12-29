@@ -613,14 +613,10 @@ async def sync_trailrun_status(
     CANCELLED runs are left untouched — those are explicit learner/teacher
     states, not derived from progress. No-ops when nothing needs to change.
     """
-    from src.db.trail_runs import TrailRun, StatusEnum
+    from src.db.trail_runs import StatusEnum
+    from src.services.learning.besuch import durchlauf_von
 
-    trailrun = (await db_session.execute(
-        select(TrailRun).where(
-            TrailRun.course_id == course_id,
-            TrailRun.user_id == user_id,
-        )
-    )).scalars().first()
+    trailrun = await durchlauf_von(db_session, user_id, course_id)
 
     if not trailrun:
         return

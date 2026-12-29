@@ -212,6 +212,7 @@ class TestRBACRuntime:
         session = _session_with_results(
             _result(all=[SimpleNamespace(usergroup_id=1)]),
             _result(first=None),
+            _result(first=None),  # no visibility set for the course
             _result(first=SimpleNamespace(id=77, name="VIP", amount=49.0, currency="EUR")),
         )
 

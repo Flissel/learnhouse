@@ -3,7 +3,7 @@ import { getCourseMetadata } from '@services/courses/courses'
 import React, { createContext, useContext, useEffect, useReducer, useMemo, useCallback, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { queryKeys } from '@/lib/query/keys'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson, usePersonDerAnsicht } from '@components/Contexts/LHSessionContext'
 
 
 // Debounce manager for coordinating saves across components
@@ -99,9 +99,13 @@ export function CourseProvider({
   courseuuid,
   withUnpublishedActivities = false,
   initialCourseStructure,
+  errorPage,
 }: any) {
   const session = useLHSession() as any
   const access_token = session?.data?.tokens?.access_token
+  // The course editor lives in here: its unsaved changes outlast signing out.
+  const angemeldet = usePerson()
+  const person = usePersonDerAnsicht()
   const lastServerDataRef = useRef<any>(null)
 
   // Normalise the UUID: callers may pass either the clean form ("abc123") or
@@ -113,10 +117,10 @@ export function CourseProvider({
 
   // For unpublished-activities variant there is no dedicated queryKeys entry,
   // so we fall back to a raw key. The canonical (non-unpublished) variant uses
-  // queryKeys.courses.meta so invalidations from save actions land correctly.
+  // queryKeys.courses.metaFor so invalidations from save actions land correctly.
   const queryKey = withUnpublishedActivities
-    ? ['course', cleanUuid, 'meta', 'withUnpublished']
-    : queryKeys.courses.meta(cleanUuid)
+    ? ['course', cleanUuid, 'meta', 'withUnpublished', person]
+    : queryKeys.courses.metaFor(cleanUuid, person)
 
   const { data: courseStructureData, error } = useQuery({
     queryKey,
@@ -126,7 +130,7 @@ export function CourseProvider({
       access_token,
       withUnpublishedActivities ? { withUnpublishedActivities: true } : { slim: true }
     ),
-    enabled: session?.status !== 'loading',
+    enabled: person !== undefined && person === angemeldet,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: true,
@@ -186,10 +190,14 @@ export function CourseProvider({
     }
   }, [effectiveData, state.isLoading])
 
+  // An editor names the reason instead of its content (`errorPage`). Once the course is there, a failed
+  // refresh leaves it alone: there may be unsaved changes in it.
+  if (error && errorPage && !courseStructureData) return errorPage(error)
+
   // 403/404 are handled by parent pages with a proper access-denied/not-found UI;
   // rendering a red banner here on top of that just adds noise. For any other
   // error (network, 500) we show a subtle inline message.
-  if (error) {
+  if (error && !errorPage) {
     const status = (error as any)?.status
     if (status === 403 || status === 404) {
       // Still render the provider so children can call useCourse() without throwing —

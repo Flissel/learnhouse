@@ -9,7 +9,7 @@ import {
   getCourseThumbnailMediaDirectory,
 } from '@services/media/media'
 import { apiFetch } from '@services/utils/ts/requests'
-import { useLHSession } from '@components/Contexts/LHSessionContext'
+import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
 import PageLoading from '@components/Objects/Loaders/PageLoading'
 import Link from 'next/link'
 import { useParams, useSearchParams, useRouter, usePathname } from 'next/navigation'
@@ -405,8 +405,9 @@ function CoursesTab({
 
   const domain = getFrontendDomain()
 
+  const person = usePerson()
   const { data, isLoading } = useQuery({
-    queryKey: [...queryKeys.courses.list(orgId), 'superadmin', page],
+    queryKey: [...queryKeys.courses.list(orgId), 'superadmin', page, person],
     queryFn: () => apiFetch(`${getAPIUrl()}ee/superadmin/organizations/${orgId}/courses?page=${page}&limit=20`, accessToken),
     enabled: !!accessToken,
     staleTime: 60_000,

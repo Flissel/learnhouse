@@ -78,7 +78,8 @@ async def test_learning_rag_reads_only_through_qdrant_adapter(monkeypatch) -> No
         new_callable=AsyncMock,
     ) as legacy_embed:
         result = await query_course_rag(
-            "Explain this", 9, _CourseOnlySession(), course_id=5, top_k=4
+            "Explain this", 9, _CourseOnlySession(), course_id=5, top_k=4,
+            activity_ids=[1], withheld_activity_ids=[],
         )
 
     legacy_embed.assert_not_called()

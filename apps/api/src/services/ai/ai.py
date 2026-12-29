@@ -28,6 +28,7 @@ from src.services.ai.schemas.ai import (
     SendActivityAIChatMessage,
     StartActivityAIChatSession,
 )
+from src.services.courses.activities.activities import verlange_lektion
 from src.services.courses.activities.utils import (
     serialize_activity_text_to_ai_comprehensible_text,
     structure_activity_content_by_type,
@@ -38,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 async def _authorize_activity_ai_access(
     request: Request,
+    activity: ActivityRead,
     course: CourseRead,
     org_id: int,
     current_user: PublicUser,
@@ -49,6 +51,7 @@ async def _authorize_activity_ai_access(
     user could stream another org's activity content back through the model —
     and have that org billed for the credit. Must run before rate limiting and
     credit reservation so an unauthorized caller never spends the victim's quota.
+    A lesson withheld from the reader, or still a draft for them, is withheld from their chat as well.
     """
     acting_user_id = resolve_acting_user_id(current_user)
     if not await is_org_member(acting_user_id, org_id, db_session):
@@ -60,6 +63,7 @@ async def _authorize_activity_ai_access(
     await check_resource_access(
         request, db_session, current_user, course.course_uuid, AccessAction.READ
     )
+    await verlange_lektion(request, activity, course, current_user, db_session)
 
 
 async def ai_start_activity_chat_session(
@@ -139,7 +143,7 @@ async def ai_start_activity_chat_session(
 
     # F5/F6: authorize the client-supplied activity before any spend.
     await _authorize_activity_ai_access(
-        request, course, org.id, current_user, db_session
+        request, activity, course, org.id, current_user, db_session
     )
 
     # F-9: per-user + per-org rate limit before any compute / credit spend.
@@ -288,7 +292,7 @@ async def ai_send_activity_chat_message(
 
     # F5/F6: authorize the client-supplied activity before any spend.
     await _authorize_activity_ai_access(
-        request, course, course.org_id, current_user, db_session
+        request, activity, course, course.org_id, current_user, db_session
     )
 
     # F-9: per-user + per-org rate limit before any compute / credit spend.
@@ -438,7 +442,7 @@ async def _get_activity_and_course_info(
     # F5: authorize before serializing any of the activity's content into the
     # model context — and before the callers rate-limit / reserve credits.
     await _authorize_activity_ai_access(
-        request, course, org.id, current_user, db_session
+        request, activity, course, org.id, current_user, db_session
     )
 
     # Get Activity Content Blocks
