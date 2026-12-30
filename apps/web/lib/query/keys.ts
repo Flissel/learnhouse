@@ -52,6 +52,10 @@ export const queryKeys = {
     werkstattAufgabe: (courseUuid: string, taskId: string) => ['kursseite', courseUuid, 'aufgabe', taskId] as const,
     werkstattAufgabeFor: (courseUuid: string, taskId: string | null, fassung: number | null, person: Person | undefined) =>
       ['kursseite', courseUuid, 'aufgabe', taskId, fassung, person] as const,
+    // Every task that was opened, for whoever has opened it.
+    werkstattAufgaben: (courseUuid: string) => ['kursseite', courseUuid, 'aufgabe'] as const,
+    // Asked again by itself every few seconds; what it finds refreshes the entries above, never this one.
+    gespraechFor: (courseUuid: string, person: Person | undefined) => ['kursseite', courseUuid, 'gespraech', person] as const,
     uebernahmeFor: (courseUuid: string, person: Person | undefined) => ['kursseite', courseUuid, 'uebernahme', person] as const,
   },
   folders: {

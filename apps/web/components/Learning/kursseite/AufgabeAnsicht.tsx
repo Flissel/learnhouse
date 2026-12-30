@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode, type RefObject } from 'react'
 import type { AufgabeZustand } from '@/hooks/queries/useKursseite'
 import { fokusRetten } from '@/hooks/queries/useVerwaltung'
-import { ART_TEXT, type AufgabeDetail, type AufgabenZeile, type Fach, type Zustand } from '@/services/learning/werkstatt'
+import { ART_TEXT, fehlerCode, type AufgabeDetail, type AufgabenZeile, type Fach, type Zustand } from '@/services/learning/werkstatt'
 
 import { LadeFehler, nebenKnopf } from '../KursZustaende'
 import MathText from '../MathText'
@@ -89,7 +89,7 @@ export default function AufgabeAnsicht({ zeile, fach, zustand, onNeuLaden, kopf,
         </p>
       </header>
       <p className="text-sm text-gray-600 empty:sr-only" role="status">{zurueck.meldung}</p>
-      {zurueck.fehler && !aufgabe?.geloescht ? <Ablehnung {...zurueck.fehler} /> : null}
+      {zurueck.fehler && (!aufgabe?.geloescht || fehlerCode(zurueck.fehler.grund) === 'konflikt') ? <Ablehnung {...zurueck.fehler} /> : null}
       {zustand.art === 'laden' ? <p className="text-sm text-gray-600" role="status">Aufgabe wird geladen …</p> : null}
       {zustand.art === 'fehler' ? <LadeFehler onNeuLaden={nochmalLaden} text={zustand.text} /> : null}
       {zustand.art === 'fehler' && fassung !== null ? (

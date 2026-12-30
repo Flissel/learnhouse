@@ -1,10 +1,11 @@
 // @ts-expect-error Bun supplies this runtime module; the web tsconfig intentionally omits Bun globals.
 import { afterEach, describe, expect, test } from 'bun:test'
-import { act } from 'react'
+import { act, useEffect, useState } from 'react'
 
 import '@/tests/navigation'
 import { dienst } from '@/tests/verwaltungsdienst'
 import { A, B, buehne, buehneAbbauen } from '@/tests/kontobuehne'
+import { queryKeys } from '@lib/query/keys'
 import type { Kursseite, Kursstand, Uebernahme } from '@/services/learning/werkstatt'
 import KursSeite from './KursSeite'
 
@@ -43,14 +44,29 @@ afterEach(buehneAbbauen)
 async function seite({ kurs = ohneStand(), daten = vorschau }: { kurs?: Kursseite; daten?: Uebernahme | (() => Response) } = {}) {
   const api = dienst()
   api.statt(WEG, () => Response.json(kurs))
+  api.statt(`${WEG}/gespraech`, () => Response.json(
+    { agent: { zustand: 'bereit', weiter_ab: null }, runde: null, version: 'v1', aeltere: false, nachrichten: [] },
+  ))
   api.statt(VORSCHAU, typeof daten === 'function' ? daten : () => Response.json(daten))
-  const buehnenbild = await buehne(<KursSeite courseuuid={KURS} orgslug="anbieter-a" />, api.antworten)
+  let kursWechseln: (_kennung: string) => void = () => undefined
+  function Seite() {
+    const [kennungJetzt, setKennung] = useState(KURS)
+    useEffect(() => { kursWechseln = setKennung }, [])
+    return <KursSeite courseuuid={kennungJetzt} orgslug="anbieter-a" />
+  }
+  const buehnenbild = await buehne(<Seite />, api.antworten)
   await buehnenbild.zeigen(A)
   const dokument = buehnenbild.seite
   return {
     ...buehnenbild, api,
     wahl: () => dokument.querySelector('select'),
     inDerWerkstatt: () => api.statt(WEG, () => Response.json({ ...kurs, stand })),
+    kursWechseln: async (naechster: string, daten: Kursseite) => {
+      buehnenbild.client.setQueryData(queryKeys.learning.kursseiteFor(`course_${naechster}`, 1), daten)
+      api.statt(`GET kurse/course_${naechster}/werkstatt`, () => Response.json(daten))
+      await act(async () => kursWechseln(naechster))
+      await buehnenbild.ruhe()
+    },
     aufbau: () => dokument.querySelector('#kursseite-aufbau'),
     gefragt: (weg: string) => api.aufrufe.filter((aufruf) => aufruf.weg === weg).length,
     zeilen: (titel: string) => Array.from(dokument.querySelectorAll('details'))
@@ -163,6 +179,17 @@ describe('Übernehmen', () => {
     expect(text()).toContain('Der Kurs liegt jetzt in der Werkstatt.')
     expect(dokument.activeElement).toBe(dokument.querySelector('h1'))
     expect(gefragt(UEBERNEHMEN)).toBe(1)
+  })
+
+  test('ein anderer Kurs danach ist nicht eben erst übernommen', async () => {
+    const { api, druecken, eingeben, inDerWerkstatt, kursWechseln, text, wahl } = await seite()
+    api.statt(UEBERNEHMEN, () => { inDerWerkstatt(); return Response.json({ aufgaben: 2, kapitel: 2, uebersprungen: 4 }, { status: 201 }) })
+    await eingeben(wahl(), 'mathe')
+    await druecken(KNOPF)
+    expect(text()).toContain('Der Kurs liegt jetzt in der Werkstatt.')
+    await kursWechseln('33333333-3333-4333-8333-333333333333', { ...ohneStand(), stand: { ...stand, titel: 'Kurs B' } })
+    expect(text()).toContain('Kurs B')
+    expect(text()).not.toContain('Der Kurs liegt jetzt in der Werkstatt.')
   })
 
   test('lässt sich der Kurs danach nicht laden, springt die Seite nicht zurück', async () => {

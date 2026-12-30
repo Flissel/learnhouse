@@ -1,8 +1,8 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useLHSession, usePerson } from '@components/Contexts/LHSessionContext'
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { useLHSession, usePerson, type Person } from '@components/Contexts/LHSessionContext'
 import { queryKeys } from '@lib/query/keys'
 import { LernFehler } from '@/services/learning/verwaltung'
 import {
@@ -25,7 +25,7 @@ export function wirdGebaut(stand: Kursstand | null | undefined): boolean {
 }
 
 /** Who asks; nobody until it is settled whose data it would be. */
-function useAnfragende() {
+export function useAnfragende() {
   const session = useLHSession()
   const person = usePerson()
   return {
@@ -34,6 +34,12 @@ function useAnfragende() {
     status: session?.status,
     darfFragen: session?.status === 'authenticated' && typeof person === 'number',
   }
+}
+
+/** After a change made elsewhere: asks for the course and the task that is open again, if they are on the page. */
+export function kursAuffrischen(client: QueryClient, courseUuid: string, person: Person | undefined): void {
+  void client.invalidateQueries({ queryKey: queryKeys.learning.kursseiteFor(courseUuid, person), exact: true })
+  void client.invalidateQueries({ queryKey: queryKeys.learning.werkstattAufgaben(courseUuid) })
 }
 
 export type KursseiteZustand =

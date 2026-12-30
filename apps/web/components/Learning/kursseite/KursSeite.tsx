@@ -4,13 +4,12 @@ import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import GeneralWrapperStyled from '@components/Objects/StyledElements/Wrappers/GeneralWrapper'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@components/ui/tabs'
 import { getUriWithOrg } from '@services/config/config'
 import { useAufgabe, useKursAenderung, useKursseite } from '@/hooks/queries/useKursseite'
 import { fokusRetten, useFokusRetter } from '@/hooks/queries/useVerwaltung'
 import {
   FACH_TEXT, fachSetzen, fehlerCode, KONFLIKT_ANDERSWO, KURS_FEHLT, NICHT_IN_WERKSTATT, WERKSTATT_WEG, zurueckholen,
-  type Fach, type Kursstand,
+  type AufgabenZeile, type Fach, type Kursstand,
 } from '@/services/learning/werkstatt'
 
 import { hauptKnopf, LadeFehler, Leer } from '../KursZustaende'
@@ -18,6 +17,10 @@ import { Hinweis } from '../verwaltung/bausteine'
 import Aufbau from './Aufbau'
 import AufgabeAnsicht from './AufgabeAnsicht'
 import FachWahl from './FachWahl'
+import Flaechen from './Flaechen'
+import type { NeuesArt } from './gespraech/Ansage'
+import Gespraech from './gespraech/Gespraech'
+import { TEILE, useReiter } from './reiter'
 import Uebernahme from './Uebernahme'
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
@@ -26,7 +29,8 @@ const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 export default function KursSeite({ orgslug, courseuuid }: { orgslug: string; courseuuid: string }) {
   return (
     <GeneralWrapperStyled>
-      {UUID.test(courseuuid) ? <Kurs courseuuid={courseuuid} orgslug={orgslug} /> : <KursFehlt orgslug={orgslug} />}
+      {/* What was opened, taken over or tried out belongs to one course. */}
+      {UUID.test(courseuuid) ? <Kurs courseuuid={courseuuid} key={courseuuid} orgslug={orgslug} /> : <KursFehlt orgslug={orgslug} />}
     </GeneralWrapperStyled>
   )
 }
@@ -116,11 +120,24 @@ function useAuswahl() {
   return { taskId, fassung, adresse, waehlen }
 }
 
-type Reiter = 'aufbau' | 'aufgabe'
-const reiterKnopf =
-  'min-h-11 flex-1 px-3 text-gray-600 focus-visible:ring-[#0E6B5C] data-[state=active]:bg-white data-[state=active]:text-gray-900'
-/** Side by side on a wide page, where the tabs are gone; else one at a time. */
-const flaeche = 'mt-0 min-w-0 max-lg:data-[state=inactive]:hidden'
+/**
+ * The task on the page. Without one in the address it is the first, and that one stays while it exists, wherever
+ * it is moved to. `nachgerueckt`: it has taken the place of another, or of none, without anybody choosing it.
+ */
+function useGezeigte(gewaehlt: string | null, aufgaben: AufgabenZeile[]) {
+  // undefined: so far there was always one in the address.
+  const [ohneWahl, setOhneWahl] = useState<string | null | undefined>(undefined)
+  const [nachgerueckt, setNachgerueckt] = useState(false)
+  const nochDa = aufgaben.some((aufgabe) => aufgabe.task_id === ohneWahl)
+  const naechste = nochDa ? ohneWahl ?? null : aufgaben[0]?.task_id ?? null
+  if (gewaehlt !== null) {
+    if (nachgerueckt) setNachgerueckt(false)
+  } else if (naechste !== ohneWahl) {
+    setOhneWahl(naechste)
+    if (ohneWahl !== undefined) setNachgerueckt(true)
+  }
+  return { taskId: gewaehlt ?? naechste, nachgerueckt }
+}
 
 /** What is being changed. `neueste`: the newest version the person knew of when asking for it. */
 type Aenderung =
@@ -135,21 +152,22 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
 }) {
   const auswahl = useAuswahl()
   const aufgaben = stand.kapitel.flatMap((kapitel) => kapitel.aufgaben)
-  const taskId = auswahl.taskId ?? aufgaben[0]?.task_id ?? null
+  const { taskId, nachgerueckt } = useGezeigte(auswahl.taskId, aufgaben)
   const zeile = aufgaben.find((aufgabe) => aufgabe.task_id === taskId)
   const { zustand, neuLaden } = useAufgabe(
     courseUuid, taskId, auswahl.fassung, stand.fach, [zeile?.fassung, zeile?.zustand, stand.quellen_bereit].join(),
   )
 
-  // The tab follows the address: with a task in it the task, and going back leads to the outline again.
-  const [reiter, setReiter] = useState<Reiter>(auswahl.taskId ? 'aufgabe' : 'aufbau')
-  const [zuletzt, setZuletzt] = useState(auswahl.taskId)
-  if (auswahl.taskId !== zuletzt) {
-    setZuletzt(auswahl.taskId)
-    setReiter(auswahl.taskId ? 'aufgabe' : 'aufbau')
-  }
-  const leiste = useRef<HTMLDivElement>(null)
+  const ansicht = useReiter(auswahl.taskId, TEILE.filter((teil) => (
+    teil === 'aufbau' || (teil === 'aufgabe' ? taskId !== null : darfAendern)
+  )))
   const aufgabeReiter = useRef<HTMLButtonElement>(null)
+  const gespraechFlaeche = useRef<HTMLDivElement>(null)
+  const gespraechKopf = useRef<HTMLHeadingElement>(null)
+  // Only for what came while the conversation was out of sight. An answer does not cover up an error.
+  const [neues, setNeues] = useState<NeuesArt | null>(null)
+  if (neues && ansicht.sichtbar('gespraech')) setNeues(null)
+  const neuesMelden = useCallback((art: NeuesArt) => setNeues((alt) => (alt === 'fehler' ? alt : art)), [])
   const kursKopf = useRef<HTMLHeadingElement>(null)
   const aufgabeKopf = useRef<HTMLHeadingElement>(null)
   const nachherRetten = useFokusRetter()
@@ -161,8 +179,8 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
   } = useKursAenderung<Aenderung>(courseUuid)
   const [meldung, setMeldung] = useState<{ taskId: string; text: string } | null>(null)
   // A change may take a minute: what counts then is the choice of that moment.
-  const jetzt = useRef(auswahl)
-  useEffect(() => { jetzt.current = auswahl })
+  const jetzt = useRef({ ...auswahl, ansicht })
+  useEffect(() => { jetzt.current = { ...auswahl, ansicht } })
 
   /** Brings back a version or a deleted task and shows it, unless something else has been chosen meanwhile. */
   async function zurueck(was: Extract<Aenderung, { taskId: string }>, knopf?: HTMLElement) {
@@ -170,7 +188,7 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
     const vorher = jetzt.current
     setMeldung(null)
     const ergebnis = await aendern(was, async (zugang) => {
-      const neu = await zurueckholen(courseUuid, ziel, nummer, neueste, zugang)
+      const neu = await zurueckholen(courseUuid, ziel, nummer, neueste, zugang, art === 'geloeschte')
       await standLaden()
       return neu
     })
@@ -183,11 +201,14 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
         ? `Fassung ${nummer} ist jetzt die neue Fassung ${ergebnis.wert}.` : 'Die Aufgabe ist wieder da.'
       setMeldung({ taskId: ziel, text })
     }
-    const unveraendert = jetzt.current.taskId === vorher.taskId && jetzt.current.fassung === vorher.fassung
+    // Whoever has gone to the conversation meanwhile, or is writing there, is not taken away from it.
+    const imGespraech = jetzt.current.ansicht.sichtbar('gespraech')
+      && (!vorher.ansicht.sichtbar('gespraech') || gespraechFlaeche.current?.contains(document.activeElement))
+    const unveraendert = jetzt.current.taskId === vorher.taskId && jetzt.current.fassung === vorher.fassung && !imGespraech
     const hin = gelungen || (art === 'fassung' && (code === 'konflikt' || code === 'fassung_unbekannt'))
     if (hin && unveraendert) {
       jetzt.current.waehlen(ziel)
-      setReiter('aufgabe')
+      ansicht.oeffnen('aufgabe')
     }
     if (art === 'geloeschte') {
       // Its button goes when somebody else was faster, too.
@@ -214,8 +235,19 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
 
   function waehlen(naechste: string) {
     zeigen(naechste)
-    // On a narrow page the task takes the place of the outline: focus opens its tab, and the keyboard goes on there.
-    if (leiste.current && getComputedStyle(leiste.current).display !== 'none') aufgabeReiter.current?.focus()
+    ansicht.oeffnen('aufgabe')
+    // On a narrow page the task takes the place of the outline: the keyboard goes on at its tab.
+    if (ansicht.reiter.includes('aufbau')) aufgabeReiter.current?.focus()
+  }
+
+  /** From a change named in the conversation to the task it is about. */
+  function ausGespraech(ziel: string, fassung: number | null) {
+    const knopf = document.activeElement
+    const neueste = aufgaben.find((aufgabe) => aufgabe.task_id === ziel)?.fassung
+    zeigen(ziel, fassung === neueste ? null : fassung)
+    // Unless there is room for both, the task takes the place of the conversation: focus opens its tab. In a course
+    // that shows no task yet, that tab comes with the address.
+    if (taskId === null || ansicht.reiter.length) nachherRetten(() => aufgabeReiter.current, knopf instanceof HTMLElement ? knopf : undefined)
   }
 
   function nochmal() {
@@ -229,10 +261,12 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
   const gesperrt = laeuft !== null
   // The outline may know before the task itself has been asked again.
   const geloescht = stand.geloescht.some((aufgabe) => aufgabe.task_id === taskId)
-  const fassungsFehler = fehler?.was.art === 'fassung' && fehler.was.taskId === taskId && !geloescht ? {
+  const konflikt = fehlerCode(fehler?.grund) === 'konflikt'
+  // The deletion may be what it was in conflict with; anything else is settled by it.
+  const fassungsFehler = fehler?.was.art === 'fassung' && fehler.was.taskId === taskId && (!geloescht || konflikt) ? {
     grund: fehler.grund,
     // Going back in the browser may lead away from the newest version again.
-    text: fehlerCode(fehler.grund) === 'konflikt' && auswahl.fassung !== null ? KONFLIKT_ANDERSWO : undefined,
+    text: konflikt && auswahl.fassung !== null ? KONFLIKT_ANDERSWO : undefined,
     onNochmal: nochmal,
   } : null
   const aufbau = (
@@ -250,8 +284,37 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
       stand={stand}
     />
   )
-  // Without the tab stop Radix gives each panel: on a wide page they would be two empty ones.
-  const teil = { forceMount: true, tabIndex: undefined } as const
+  const aufgabe = taskId === null ? null : (
+    <AufgabeAnsicht
+      fach={stand.fach}
+      fassung={auswahl.fassung}
+      kopf={aufgabeKopf}
+      onFassung={(fassung) => zeigen(taskId, fassung)}
+      onNeuLaden={neuLaden}
+      zeile={zeile}
+      zurueck={{
+        gesperrt,
+        laeuft: laeuft?.art === 'fassung' && laeuft.taskId === taskId,
+        fehler: fassungsFehler,
+        meldung: meldung?.taskId === taskId ? meldung.text : '',
+        onZurueck: darfAendern && !geloescht
+          ? (nummer, neueste) => { void zurueck({ art: 'fassung', taskId, nummer, neueste }) } : null,
+      }}
+      zustand={zustand}
+    />
+  )
+  const gespraech = darfAendern ? (
+    <Gespraech
+      courseUuid={courseUuid}
+      // What somebody is writing does not come to be about a task by itself.
+      gewaehlt={zeile && !nachgerueckt ? { taskId: zeile.task_id, nummer: zeile.nummer, titel: zeile.titel } : null}
+      kopf={gespraechKopf}
+      math={stand.fach === 'mathe'}
+      nummern={new Map(aufgaben.map(({ task_id, nummer }) => [task_id, nummer]))}
+      onAufgabe={ausGespraech}
+      onNeues={neuesMelden}
+    />
+  ) : null
   return (
     <>
       <header className="min-w-0">
@@ -278,38 +341,13 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
       {stand.quellen_bereit ? null : (
         <Hinweis text="Die Quellen dieses Kurses sind gerade nicht lesbar. Einige Prüfungen fehlen deshalb." />
       )}
-      {taskId === null ? aufbau : (
-        <Tabs onValueChange={(wert) => setReiter(wert === 'aufgabe' ? 'aufgabe' : 'aufbau')} value={reiter}>
-          <TabsList aria-label="Teile der Kursseite" className="mb-4 flex h-auto w-full items-stretch bg-gray-100 lg:hidden" ref={leiste}>
-            <TabsTrigger className={reiterKnopf} value="aufbau">Aufbau</TabsTrigger>
-            <TabsTrigger className={reiterKnopf} ref={aufgabeReiter} value="aufgabe">Aufgabe</TabsTrigger>
-          </TabsList>
-          <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]">
-            <TabsContent className={`${flaeche} lg:sticky lg:top-20`} {...teil} value="aufbau">
-              {aufbau}
-            </TabsContent>
-            <TabsContent className={flaeche} {...teil} value="aufgabe">
-              <AufgabeAnsicht
-                fach={stand.fach}
-                fassung={auswahl.fassung}
-                kopf={aufgabeKopf}
-                onFassung={(fassung) => { if (taskId !== null) zeigen(taskId, fassung) }}
-                onNeuLaden={neuLaden}
-                zeile={zeile}
-                zurueck={{
-                  gesperrt,
-                  laeuft: laeuft?.art === 'fassung' && laeuft.taskId === taskId,
-                  fehler: fassungsFehler,
-                  meldung: meldung?.taskId === taskId ? meldung.text : '',
-                  onZurueck: darfAendern && taskId !== null && !geloescht
-                    ? (nummer, neueste) => { void zurueck({ art: 'fassung', taskId, nummer, neueste }) } : null,
-                }}
-                zustand={zustand}
-              />
-            </TabsContent>
-          </div>
-        </Tabs>
-      )}
+      <Flaechen
+        ansicht={ansicht}
+        aufgabeReiter={aufgabeReiter}
+        gespraechFlaeche={gespraechFlaeche}
+        neues={neues}
+        teile={{ aufbau, aufgabe, gespraech }}
+      />
     </>
   )
 }

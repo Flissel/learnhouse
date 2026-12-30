@@ -34,6 +34,7 @@ Nummer = Annotated[int, Field(strict=True, ge=1)]
 class ZurueckholenWrite(_Strict):
     number: Nummer | None  # null: a mere idea, which has no version
     based_on: Nummer | None
+    geloescht: Annotated[bool, Field(strict=True)] | None = None  # whether she saw the task as deleted
 
 
 class FachWrite(_Strict):
@@ -80,12 +81,15 @@ async def _ansehen(
     user: PublicUser = Depends(_person),
     db_session: AsyncSession = Depends(get_db_session),
 ) -> _Werkstatt:
+    """The last to need the database: its connection goes back before Learning, which may take long, is asked."""
     try:
-        return _Werkstatt(zugang, await person_fuer_learning(db_session, user))
+        actor = await person_fuer_learning(db_session, user)
     except KennungVergeben:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="learner id belongs to another account"
         ) from None
+    await db_session.close()
+    return _Werkstatt(zugang, actor)
 
 
 def _darf_aendern(zugang: Kurszugang = Depends(_zugang)) -> None:
@@ -127,7 +131,10 @@ async def get_aufgabe(
 async def post_zurueckholen(
     task_id: UUID, payload: ZurueckholenWrite, kurs: _Werkstatt = Depends(_ansehen)
 ) -> dict[str, Any]:
-    return await kurs.weiterleiten("POST", f"/aufgaben/{task_id}/zurueckholen", json=payload.model_dump())
+    angaben = payload.model_dump()
+    if payload.geloescht is None:  # an earlier Learning does not know the field
+        del angaben["geloescht"]
+    return await kurs.weiterleiten("POST", f"/aufgaben/{task_id}/zurueckholen", json=angaben)
 
 
 @router.put("/fach", dependencies=NUR_AENDERNDE)

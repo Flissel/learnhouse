@@ -141,13 +141,13 @@ export function lohntNochmal(fehler: unknown): boolean {
 
 // --- Answers: the known fields are checked, more of them do no harm ---------------------------
 
-function istListe<T>(value: unknown, pruefe: (_eintrag: unknown) => _eintrag is T): value is T[] {
+export function istListe<T>(value: unknown, pruefe: (_eintrag: unknown) => _eintrag is T): value is T[] {
   return Array.isArray(value) && value.every(pruefe)
 }
 
-const istNummer = (value: unknown): value is number => istZahl(value) && Number.isInteger(value) && value >= 1
-const istNummerOderNull = (value: unknown): value is number | null => value === null || istNummer(value)
-const istSchluessel = <T extends object>(texte: T, value: unknown): value is keyof T => istString(value) && Object.hasOwn(texte, value)
+export const istNummer = (value: unknown): value is number => istZahl(value) && Number.isInteger(value) && value >= 1
+export const istNummerOderNull = (value: unknown): value is number | null => value === null || istNummer(value)
+export const istSchluessel = <T extends object>(texte: T, value: unknown): value is keyof T => istString(value) && Object.hasOwn(texte, value)
 const istArtOderNull = (value: unknown): value is Aufgabenart | null => value === null || istSchluessel(ART_TEXT, value)
 
 function istAufgabenZeile(value: unknown): value is AufgabenZeile {
@@ -218,7 +218,7 @@ function istUebernahmeErgebnis(value: unknown): value is UebernahmeErgebnis {
 
 // --- Calls ------------------------------------------------------------------------------------
 
-const werkstattPfad = (courseUuid: string) => `verwaltung/kurse/${encodeURIComponent(courseUuid)}/werkstatt`
+export const werkstattPfad = (courseUuid: string) => `verwaltung/kurse/${encodeURIComponent(courseUuid)}/werkstatt`
 const aufgabePfad = (courseUuid: string, taskId: string) => `${werkstattPfad(courseUuid)}/aufgaben/${encodeURIComponent(taskId)}`
 
 export async function kursseiteLaden(courseUuid: string, accessToken?: string): Promise<Kursseite> {
@@ -235,13 +235,14 @@ export async function aufgabeLaden(
 
 /**
  * Makes an earlier version the newest again, or brings a deleted task back. `basedOn` is the newest version
- * the person has seen; both are null for a mere idea. Returns the number of the new version.
+ * the person has seen; both are null for a mere idea. `geloescht`: whether she saw the task as deleted.
+ * Returns the number of the new version.
  */
 export async function zurueckholen(
-  courseUuid: string, taskId: string, number: number | null, basedOn: number | null, accessToken?: string,
+  courseUuid: string, taskId: string, number: number | null, basedOn: number | null, accessToken?: string, geloescht?: boolean,
 ): Promise<number | null> {
   const antwort = await anfrage(
-    `${aufgabePfad(courseUuid, taskId)}/zurueckholen`, 'POST', accessToken, { number, based_on: basedOn },
+    `${aufgabePfad(courseUuid, taskId)}/zurueckholen`, 'POST', accessToken, { number, based_on: basedOn, geloescht },
   )
   return erwarte(antwort, istZurueckgeholt).fassung
 }

@@ -24,12 +24,23 @@ _VORSATZ = "/api/v1/kursseite"
 _KEY_MIN_LENGTH = 32
 
 NICHT_ERREICHBAR = "werkstatt_nicht_erreichbar"
+ANTWORT_UNGUELTIG = "werkstatt_antwort_ungueltig"
 KURS_UNBEKANNT = "kurs_unbekannt"
+ZU_GROSS = "zu_gross"
+KEIN_BILD = "kein_bild"
 _KONFLIKT = "konflikt"
 # What the browser may learn about a refusal; anything else means the Werkstatt is not usable now.
 _BEKANNT = {
-    404: frozenset({KURS_UNBEKANNT, "aufgabe_unbekannt", "fassung_unbekannt", "nicht_veroeffentlicht"}),
-    409: frozenset({_KONFLIKT, "schon_uebernommen", "wird_gebaut"}),
+    404: frozenset({
+        KURS_UNBEKANNT, "aufgabe_unbekannt", "fassung_unbekannt", "nicht_veroeffentlicht", "runde_unbekannt",
+        "auswahl_unbekannt",
+    }),
+    409: frozenset({
+        _KONFLIKT, "schon_uebernommen", "wird_gebaut", "zu_viele_wartend", "runde_offen",
+        "runde_nicht_wiederholbar", "schon_gewaehlt",
+    }),
+    413: frozenset({ZU_GROSS}),
+    422: frozenset({"rechte_fehlen", "bild_unbekannt", KEIN_BILD, "zu_viele_punkte"}),
     502: frozenset({"entwurf_nicht_lesbar"}),
 }
 
@@ -86,20 +97,25 @@ async def werkstatt(
     actor: str,
     json: dict[str, Any] | None = None,
     params: dict[str, Any] | None = None,
+    content: bytes | None = None,
+    content_type: str | None = None,
     timeout: float = 60.0,
 ) -> Any:
     """Learning's answer (a JSON object), or ``WerkstattFehler``.
 
-    ``pfad`` is below ``/api/v1/kursseite`` and made of checked ids only."""
+    ``pfad`` is below ``/api/v1/kursseite`` and made of checked ids only. ``content`` goes out as it is, with
+    its ``content_type``, in place of ``json``."""
     key = os.environ.get(KEY_ENV, "")
     if len(key) < _KEY_MIN_LENGTH:
         raise _nicht_erreichbar("no service key configured")
     basis = os.environ.get(URL_ENV, "http://learning-api:8090").rstrip("/")
     koepfe = {"X-LearnHouse-Learning-Service-Key": key, "X-Learning-Actor": actor}
+    if content_type is not None:
+        koepfe["Content-Type"] = content_type
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.request(
-                method, f"{basis}{_VORSATZ}{pfad}", headers=koepfe, json=json, params=params
+                method, f"{basis}{_VORSATZ}{pfad}", headers=koepfe, json=json, content=content, params=params
             )
     except (httpx.HTTPError, httpx.InvalidURL) as fehler:
         raise _nicht_erreichbar(type(fehler).__name__) from None

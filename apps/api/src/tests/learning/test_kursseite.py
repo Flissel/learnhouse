@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from uuid import UUID, uuid4
 
 import httpx
@@ -94,6 +96,26 @@ async def _ruf(client, weg: str, uuid: str = KURS, **kwargs) -> httpx.Response:
     if koerper is not None:
         kwargs.setdefault("json", koerper)
     return await client.request(method, f"{BASIS}/{uuid}/werkstatt{pfad}", **kwargs)
+
+
+@contextmanager
+def _belegte_verbindungen(engine) -> Iterator[set[int]]:
+    """The connections taken from the pool and not given back, kept up to date while it is open."""
+    offen: set[int] = set()
+
+    def geholt(_dbapi, record, _proxy) -> None:
+        offen.add(id(record))
+
+    def zurueck(_dbapi, record) -> None:
+        offen.discard(id(record))
+
+    event.listen(engine.sync_engine, "checkout", geholt)
+    event.listen(engine.sync_engine, "checkin", zurueck)
+    try:
+        yield offen
+    finally:
+        event.remove(engine.sync_engine, "checkout", geholt)
+        event.remove(engine.sync_engine, "checkin", zurueck)
 
 
 async def _kennungen(db) -> dict[int, str]:
@@ -254,6 +276,40 @@ async def test_jeder_weg_trifft_seinen_weg_in_learning(db, leute, kurs, learning
     ]
 
 
+async def test_keine_verbindung_waehrend_learning_gefragt_wird(
+    db, engine, leute, kurs, learning, monkeypatch  # noqa: F811
+) -> None:
+    belegt: list[int] = []
+    wer = _Wer()
+    with _belegte_verbindungen(engine) as offen:
+        def antworten(request: httpx.Request) -> httpx.Response:
+            belegt.append(len(offen))
+            return learning(request)
+
+        _ersetzen(monkeypatch, antworten)
+        async with _client(db, wer) as client:
+            for name in ("root", "admin"):  # hers is stored on the first request, Root's never
+                await db.close()
+                assert not offen
+                await db.execute(select(Course.id))
+                assert offen  # the count does see one that is held
+                wer.user = leute[name]
+                for weg in WEGE:
+                    assert (await _ruf(client, weg)).is_success, (name, weg)
+    assert belegt == [0] * 2 * len(WEGE)
+
+
+async def test_geloescht_geht_nur_mit_wenn_es_gesagt_ist(db, leute, kurs, learning) -> None:  # noqa: F811
+    wer = _Wer()
+    wer.user = leute["admin"]
+    ohne = {"number": None, "based_on": None}
+    async with _client(db, wer) as client:
+        for angabe in ({}, {"geloescht": None}, {"geloescht": True}, {"geloescht": False}):
+            assert (await _ruf(client, "zurueckholen", json={**ohne, **angabe})).status_code == 200
+    assert [json.loads(a.content) for a in learning.anfragen] == [
+        ohne, ohne, {**ohne, "geloescht": True}, {**ohne, "geloescht": False}]
+
+
 async def test_kurs_kommt_aus_dem_pfad_nicht_aus_dem_koerper(db, leute, kurs, learning) -> None:  # noqa: F811
     fremd = KURS_B.removeprefix("course_")
     wer = _Wer()
@@ -270,7 +326,7 @@ async def test_kurs_kommt_aus_dem_pfad_nicht_aus_dem_koerper(db, leute, kurs, le
 
 @pytest.mark.parametrize("koerper", [
     {}, {"number": 1}, {"based_on": 1}, {"number": "1", "based_on": 1}, {"number": True, "based_on": 1},
-    {"number": 0, "based_on": 1},
+    {"number": 0, "based_on": 1}, {"number": 1, "based_on": 1, "geloescht": "true"},
 ])
 async def test_zurueckholen_nimmt_nur_klare_nummern(db, leute, kurs, learning, koerper) -> None:  # noqa: F811
     wer = _Wer()

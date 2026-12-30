@@ -1,6 +1,6 @@
 // @ts-expect-error Bun supplies this runtime module; the web tsconfig intentionally omits Bun globals.
 import { afterEach, describe, expect, test } from 'bun:test'
-import { act, useMemo, useSyncExternalStore, type ReactNode } from 'react'
+import { act, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { environmentManager } from '@tanstack/react-query'
 import { Element as Baustein } from 'happy-dom'
 import { SearchParamsContext } from 'next/dist/shared/lib/hooks-client-context.shared-runtime'
@@ -8,12 +8,15 @@ import { SearchParamsContext } from 'next/dist/shared/lib/hooks-client-context.s
 import '@/tests/navigation'
 import { dienst } from '@/tests/verwaltungsdienst'
 import { A, ABGEMELDET, B, buehne, buehneAbbauen } from '@/tests/kontobuehne'
+import { queryKeys } from '@lib/query/keys'
 import type { UseSessionReturn } from '@components/Contexts/AuthContext'
+import type { Aenderung, Nachricht, Runde, Verlauf } from '@/services/learning/gespraech'
 import type { AufgabeDetail, AufgabenZeile, Kursseite, Kursstand, Zustand } from '@/services/learning/werkstatt'
 import KursSeite from './KursSeite'
 
 const KURS = '11111111-1111-4111-8111-111111111111'
 const WEG = `GET kurse/course_${KURS}/werkstatt`
+const GESPRAECH = `${WEG}/gespraech`
 const id = (nummer: number) => `22222222-2222-4222-8222-${String(nummer).padStart(12, '0')}`
 const wegZu = (nummer: number, fassung?: number) => `${WEG}/aufgaben/${id(nummer)}${fassung ? `?fassung=${fassung}` : ''}`
 const link = (nummer: number, fassung: number, ablauf = 1) => `https://lernen.example.invalid/ansicht/${nummer}-${fassung}-${ablauf}`
@@ -61,18 +64,29 @@ afterEach(() => {
   adresse.geschoben = []
 })
 
-async function seite({ kurse = kurs([zeile(1), zeile(2)]), suche = '', kennung = KURS, sitzung = A, vorbereiten, antworten }: {
+async function seite({ kurse = kurs([zeile(1), zeile(2)]), suche = '', kennung = KURS, sitzung = A, breite = 800, gespraech = [], vorbereiten, antworten }: {
   kurse?: Kursseite
   suche?: string
   kennung?: string
   sitzung?: UseSessionReturn
+  /** Of the window, in pixels. */
+  breite?: number
+  gespraech?: Nachricht[]
   vorbereiten?: (_api: ReturnType<typeof dienst>) => void
   antworten?: (_url: string, _von: string) => Response | undefined
 } = {}) {
   const api = dienst()
   const stelle = (daten: Kursseite) => api.statt(WEG, () => Response.json(daten))
   const stelleAufgabe = (nummer: number, mehr?: Partial<AufgabeDetail>) => api.statt(wegZu(nummer), () => Response.json(detail(nummer, mehr)))
+  let version = 0
+  const stelleGespraech = (nachrichten: Nachricht[]) => {
+    version += 1
+    const verlauf: Verlauf = { agent: { zustand: 'bereit', weiter_ab: null }, runde: null, version: `v${version}`, aeltere: false, nachrichten }
+    api.statt(GESPRAECH, () => Response.json(verlauf))
+    api.statt(`${GESPRAECH}/lauf`, () => Response.json({ agent: verlauf.agent, runde: null, version: verlauf.version }))
+  }
   stelle(kurse)
+  stelleGespraech(gespraech)
   for (let nummer = 1; nummer <= 6; nummer += 1) stelleAufgabe(nummer)
   vorbereiten?.(api)
 
@@ -89,8 +103,14 @@ async function seite({ kurse = kurs([zeile(1), zeile(2)]), suche = '', kennung =
     echt.clearInterval(nummer)
   }) as typeof clearInterval
 
+  let kursWechseln: (_kennung: string) => void = () => undefined
+  function Seite() {
+    const [kennungJetzt, setKennung] = useState(kennung)
+    useEffect(() => { kursWechseln = setKennung }, [])
+    return <KursSeite courseuuid={kennungJetzt} orgslug="anbieter-a" />
+  }
   const buehnenbild = await buehne(
-    <MitAdresse><KursSeite courseuuid={kennung} orgslug="anbieter-a" /></MitAdresse>,
+    <MitAdresse><Seite /></MitAdresse>,
     (url, von, init) => antworten?.(url, von) ?? api.antworten(url, von, init),
   )
   const gehen = (ziel: string) => {
@@ -98,6 +118,9 @@ async function seite({ kurse = kurs([zeile(1), zeile(2)]), suche = '', kennung =
     adresse.hoerer.forEach((hoerer) => hoerer())
   }
   gehen(suche)
+  const fensterBreite = (width: number) =>
+    (window as unknown as { happyDOM: { setViewport: (_groesse: { width: number }) => void } }).happyDOM.setViewport({ width })
+  fensterBreite(breite)
   window.history.pushState = (_daten, _titel, url) => {
     adresse.geschoben.push(String(url))
     gehen(String(url))
@@ -108,7 +131,23 @@ async function seite({ kurse = kurs([zeile(1), zeile(2)]), suche = '', kennung =
   const rahmen = () => dokument.querySelector('iframe')
   const reiter = (name: string) => Array.from(dokument.querySelectorAll<HTMLElement>('[role="tab"]')).find((tab) => tab.textContent === name)
   return {
-    ...buehnenbild, api, rahmen, reiter, stelle, stelleAufgabe,
+    ...buehnenbild, api, rahmen, reiter, stelle, stelleAufgabe, stelleGespraech,
+    breite: async (width: number) => {
+      await act(async () => fensterBreite(width))
+      await buehnenbild.ruhe()
+    },
+    /** Goes on with another course whose answer is there already, so that nothing is taken away in between. */
+    kursWechseln: async (naechster: string, daten: Kursseite) => {
+      api.statt(`GET kurse/course_${naechster}/werkstatt`, () => Response.json(daten))
+      buehnenbild.client.setQueryData(queryKeys.learning.kursseiteFor(`course_${naechster}`, 1), daten)
+      await act(async () => kursWechseln(naechster))
+      await buehnenbild.ruhe()
+    },
+    /** What the page does by itself every few seconds. */
+    nachfragen: async () => {
+      await act(async () => { void buehnenbild.client.invalidateQueries({ queryKey: queryKeys.learning.gespraechFor(`course_${KURS}`, 1) }) })
+      await buehnenbild.ruhe()
+    },
     zurueck: async (ziel: string) => {
       await act(async () => gehen(ziel))
       await buehnenbild.ruhe()
@@ -239,12 +278,16 @@ describe('Aufbau', () => {
       [{ quellen_bereit: false }, 'Die Quellen dieses Kurses sind gerade nicht lesbar. Einige Prüfungen fehlen deshalb.'],
       [{}, 'Dieser Kurs hat noch keine Aufgaben.'],
     ] as Array<[Partial<Kursstand>, string]>) {
-      const { api, text, seite: dokument } = await seite({ kurse: kurs([], mehr) })
-      expect(text()).toContain(satz)
-      expect(text().includes('noch keine Aufgaben')).toBe(!mehr.grobentwurf)
-      expect(dokument.querySelector('[role="tablist"]')).toBeNull()
-      expect(api.aufrufe.map(({ weg }) => weg)).toEqual([WEG])
-      buehneAbbauen()
+      for (const admin of [false, true]) {
+        const daten = kurs([], mehr)
+        const { api, feld, text, seite: dokument } = await seite({ kurse: admin ? daten : ohneRechte(daten) })
+        expect(text()).toContain(satz)
+        expect(text().includes('noch keine Aufgaben')).toBe(!mehr.grobentwurf)
+        // Whoever may change the course can talk about it in any of these states.
+        expect([feld() !== null, dokument.querySelector('[role="tablist"]') !== null]).toEqual([admin, admin])
+        expect(api.aufrufe.map(({ weg }) => weg).sort()).toEqual(admin ? [WEG, GESPRAECH] : [WEG])
+        buehneAbbauen()
+      }
     }
   })
 })
@@ -720,7 +763,7 @@ describe('Tastatur und schmale Seite', () => {
   const gewaehlt = (tab: HTMLElement | undefined) => tab?.getAttribute('aria-selected')
 
   test('zwei echte Reiter, mit den Pfeiltasten zu wechseln', async () => {
-    const { reiter, seite: dokument, taste } = await seite()
+    const { reiter, seite: dokument, taste } = await seite({ kurse: ohneRechte(kurs([zeile(1), zeile(2)])) })
     expect(Array.from(dokument.querySelectorAll('[role="tab"]')).map((tab) => tab.textContent)).toEqual(['Aufbau', 'Aufgabe'])
     expect(gewaehlt(reiter('Aufbau'))).toBe('true')
     await act(async () => reiter('Aufbau')?.focus())
@@ -748,8 +791,7 @@ describe('Tastatur und schmale Seite', () => {
   })
 
   test('auf der breiten Seite, ohne Reiter, bleibt die Tastatur in der Liste', async () => {
-    const { aufgabe, druecken, seite: dokument } = await seite()
-    dokument.querySelector<HTMLElement>('[role="tablist"]')?.style.setProperty('display', 'none')
+    const { aufgabe, druecken, seite: dokument } = await seite({ breite: 1440 })
     await druecken(aufgabe(2))
     expect(dokument.activeElement).toBe(aufgabe(2) ?? null)
   })
@@ -757,7 +799,7 @@ describe('Tastatur und schmale Seite', () => {
   test('die Flächen selbst sind keine Haltepunkte der Tastatur', async () => {
     const { seite: dokument } = await seite()
     const flaechen = Array.from(dokument.querySelectorAll('[role="tabpanel"]'))
-    expect(flaechen.map((tafel) => tafel.getAttribute('tabindex'))).toEqual([null, null])
+    expect(flaechen.map((tafel) => tafel.getAttribute('tabindex'))).toEqual([null, null, null])
   })
 
   test('mit einer Aufgabe in der Adresse beginnt die Seite bei ihr', async () => {
@@ -899,7 +941,7 @@ describe('Fassungen', () => {
     await druecken(ausloeser)
     const vorher = gefragt(WEG)
     await druecken(knopf('Zurückholen', dialog()))
-    expect(api.geaendert()).toEqual([{ weg: HOLEN, body: { number: 2, based_on: 4 } }])
+    expect(api.geaendert()).toEqual([{ weg: HOLEN, body: { number: 2, based_on: 4, geloescht: false } }])
     expect(gefragt(WEG)).toBe(vorher + 1)
     expect(adresse.geschoben).toEqual([`?aufgabe=${id(1)}`])
     expect(rahmen()?.getAttribute('src')).toBe(link(1, 5))
@@ -960,7 +1002,7 @@ describe('Fassungen', () => {
 
       api.statt(HOLEN, abgelehnt(409, 'konflikt', { neueste: 5 }))
       await druecken(knopf('Zurückholen', dialog()))
-      expect(api.geaendert()).toEqual([{ weg: HOLEN, body: { number: 2, based_on: 4 } }])
+      expect(api.geaendert()).toEqual([{ weg: HOLEN, body: { number: 2, based_on: 4, geloescht: false } }])
       expect(tafel()).toContain('Die Aufgabe wurde inzwischen geändert. Sie sehen jetzt den neuesten Stand.')
       expect(knopf('Erneut versuchen')).toBeUndefined()
       expect(rahmen()?.getAttribute('src')).toBe(link(1, 5))
@@ -1105,7 +1147,7 @@ describe('Fassungen', () => {
 
     api.statt(HOLEN, () => { bei(5); return Response.json({ fassung: 5 }) })
     await druecken('Erneut versuchen')
-    expect(api.geaendert().map(({ body }) => body)).toEqual([{ number: 2, based_on: 4 }, { number: 2, based_on: 4 }])
+    expect(api.geaendert().map(({ body }) => body)).toEqual(Array.from({ length: 2 }, () => ({ number: 2, based_on: 4, geloescht: false })))
     expect(tafel()).not.toContain(NICHT_ERREICHBAR)
     expect(rahmen()?.getAttribute('src')).toBe(link(1, 5))
     expect(dokument.activeElement).toBe(kopf())
@@ -1206,7 +1248,7 @@ describe('Gelöschte Aufgaben', () => {
 
   test('zurückgeholt wird die letzte Fassung, auch eine bloße Idee; danach ist die Aufgabe ausgewählt', async () => {
     for (const [nummer, body, zurueckgegeben] of [
-      [5, { number: 3, based_on: 3 }, 4], [6, { number: null, based_on: null }, null],
+      [5, { number: 3, based_on: 3, geloescht: true }, 4], [6, { number: null, based_on: null, geloescht: true }, null],
     ] as const) {
       const { api, aufgabe, dialog, druecken, knopf, reiter, seite: dokument, stelle, stelleAufgabe, tafel } =
         await seite({ kurse: kurs([zeile(1)], { geloescht: weg }) })
@@ -1302,7 +1344,437 @@ describe('Gelöschte Aufgaben', () => {
     await act(async () => weiter(Response.json({ fassung: 4 })))
     await ruhe()
     expect(dokument.activeElement?.id).toBe('kursseite-aufgabe')
-    expect(api.geaendert().map(({ body }) => body)).toEqual(Array.from({ length: 3 }, () => ({ number: 3, based_on: 3 })))
+    expect(api.geaendert().map(({ body }) => body)).toEqual(Array.from({ length: 3 }, () => ({ number: 3, based_on: 3, geloescht: true })))
+  })
+})
+
+/** Narrow, one at a time; the outline next to one of the other two; all three. */
+const [SCHMAL, MITTEL, BREIT] = [390, 1100, 1440]
+
+describe('Gespräch auf der Kursseite', () => {
+  const created_at = '2026-12-29T20:00:00Z'
+  const agent = (id_: string, text = 'Fertig.'): Nachricht => ({ id: id_, art: 'agent', text, created_at })
+  const mensch = (...aenderungen: Aenderung[]): Nachricht => ({
+    id: 'm1', art: 'mensch', text: 'Bitte ändern', created_at, task_id: null, bilder: [],
+    runde: { id: 'r1', state: 'fertig', fehler: null, weiter_ab: null, aenderungen },
+  })
+  const fassungGeaendert = (nummer: number, fassung: number): Aenderung => ({ art: 'fassung', task_id: id(nummer), fassung })
+  const flaechen = (dokument: Document) => Object.fromEntries(Array.from(dokument.querySelectorAll('[role="tabpanel"]')).map((tafel) => [
+    document.getElementById(tafel.getAttribute('aria-labelledby') ?? '')?.textContent, !tafel.classList.contains('hidden'),
+  ]))
+  /** The tabs there are to choose from, the open one in brackets. */
+  const leiste = (dokument: Document) => {
+    const liste = dokument.querySelector('[role="tablist"]')
+    if (!liste || liste.classList.contains('hidden')) return []
+    return Array.from(liste.querySelectorAll('[role="tab"]')).filter((tab) => !tab.classList.contains('hidden'))
+      .map((tab) => (tab.getAttribute('aria-selected') === 'true' ? `[${tab.textContent}]` : tab.textContent))
+  }
+  const NEU = 'Gespräch Neue Antwort'
+  /** What a message is about, as it says above the field. */
+  const bezug = (dokument: Document) => dokument.querySelector('form p[dir="auto"]')?.textContent
+
+  test('je nach Breite stehen eine, zwei oder alle drei Flächen da; das Gespräch gibt es genau einmal', async () => {
+    const { breite, druecken, reiter, seite: dokument } = await seite({ breite: SCHMAL })
+    expect(leiste(dokument)).toEqual(['[Aufbau]', 'Aufgabe', 'Gespräch'])
+    expect(flaechen(dokument)).toEqual({ Aufbau: true, Aufgabe: false, Gespräch: false })
+    await druecken(reiter('Gespräch'))
+    expect(flaechen(dokument)).toEqual({ Aufbau: false, Aufgabe: false, Gespräch: true })
+    const feld = dokument.querySelector('textarea')
+
+    await breite(MITTEL)
+    expect(leiste(dokument)).toEqual(['Aufgabe', '[Gespräch]'])
+    expect(flaechen(dokument)).toEqual({ Aufbau: true, Aufgabe: false, Gespräch: true })
+    await druecken(reiter('Aufgabe'))
+    expect(flaechen(dokument)).toEqual({ Aufbau: true, Aufgabe: true, Gespräch: false })
+
+    await breite(BREIT)
+    expect(leiste(dokument)).toEqual([])
+    expect(flaechen(dokument)).toEqual({ Aufbau: true, Aufgabe: true, Gespräch: true })
+    expect([dokument.querySelectorAll('textarea').length, dokument.querySelector('textarea') === feld]).toEqual([1, true])
+  })
+
+  test('ohne gewählten Reiter steht neben dem Aufbau die Aufgabe', async () => {
+    const { seite: dokument } = await seite({ breite: MITTEL })
+    expect(leiste(dokument)).toEqual(['[Aufgabe]', 'Gespräch'])
+    expect(flaechen(dokument)).toEqual({ Aufbau: true, Aufgabe: true, Gespräch: false })
+  })
+
+  test('die Pfeiltasten gehen nur durch die Reiter, die es gerade gibt', async () => {
+    const { reiter, seite: dokument, taste } = await seite({ breite: MITTEL })
+    await act(async () => reiter('Aufgabe')?.focus())
+    await taste('ArrowLeft')
+    expect(leiste(dokument)).toEqual(['Aufgabe', '[Gespräch]'])
+    await taste('ArrowRight')
+    expect(leiste(dokument)).toEqual(['[Aufgabe]', 'Gespräch'])
+  })
+
+  test('Text und angehängtes Bild überstehen jeden Wechsel von Reiter und Breite', async () => {
+    const { api, breite, druecken, feld, reiter, ruhe, seite: dokument, tippen } = await seite({ breite: SCHMAL })
+    api.statt(`POST ${GESPRAECH.slice(4)}/bilder`, () => Response.json(
+      { url: 'https://lernen.example.invalid/lernsequenz-medien/bild-1.png', width: 6, height: 4, beleg: 'beleg-1' }, { status: 201 },
+    ))
+    await druecken(reiter('Gespräch'))
+    await tippen('Ein halber Satz')
+    const eingang = dokument.querySelector('input[type="file"]')
+    Object.defineProperty(eingang, 'files', { configurable: true, value: [new File(['x'], 'skizze.png', { type: 'image/png' })] })
+    await act(async () => { eingang?.dispatchEvent(new window.Event('change', { bubbles: true })) })
+    await ruhe()
+    const titel = () => Array.from(dokument.querySelectorAll('input')).filter((eines) => eines.value.startsWith('skizze')).length
+    expect(titel()).toBe(1)
+
+    const vorher = feld()
+    for (const schritt of [
+      () => druecken(reiter('Aufbau')), () => druecken(reiter('Aufgabe')), () => breite(MITTEL), () => druecken(reiter('Gespräch')),
+      () => breite(BREIT), () => breite(SCHMAL),
+    ]) {
+      await schritt()
+      expect(feld() === vorher).toBe(true)
+      expect([feld()?.value, titel()]).toEqual(['Ein halber Satz', 1])
+    }
+  })
+
+  test('ein leerer Kurs hat Aufbau und Gespräch; die erste Aufgabe kommt dazu, und im Feld bleibt alles stehen', async () => {
+    const { api, breite, druecken, feld, nachfragen, rahmen, reiter, seite: dokument, stelle, stelleGespraech, text, tippen } =
+      await seite({ kurse: kurs([]), breite: SCHMAL })
+    expect(text()).toContain('Dieser Kurs hat noch keine Aufgaben.')
+    expect(leiste(dokument)).toEqual(['[Aufbau]', 'Gespräch'])
+    expect(api.aufrufe.map(({ weg }) => weg).sort()).toEqual([WEG, GESPRAECH])
+    for (const pixel of [MITTEL, BREIT]) {
+      await breite(pixel)
+      expect(leiste(dokument)).toEqual([])
+      expect(flaechen(dokument)).toEqual({ Aufbau: true, Gespräch: true })
+    }
+
+    await breite(SCHMAL)
+    await druecken(reiter('Gespräch'))
+    expect(text()).toContain('Zum ganzen Kurs')
+    await tippen('Und dann noch')
+    const vorher = feld()
+    stelle(kurs([zeile(1)]))
+    stelleGespraech([mensch({ art: 'angelegt', task_id: id(1), fassung: 1 }), agent('a1')])
+    await nachfragen()
+    expect(leiste(dokument)).toEqual(['Aufbau', 'Aufgabe', '[Gespräch]'])
+    expect(rahmen()?.getAttribute('src')).toBe(link(1, 1))
+    expect(feld() === vorher).toBe(true)
+    expect(feld()?.value).toBe('Und dann noch')
+  })
+
+  test('steht das Gespräch im leeren Kurs neben dem Aufbau, bleibt es dort, wenn die erste Aufgabe kommt', async () => {
+    const { feld, nachfragen, seite: dokument, stelle, stelleGespraech, tippen } = await seite({ kurse: kurs([]), breite: MITTEL })
+    await tippen('Und dann noch')
+    await act(async () => feld()?.focus())
+    stelle(kurs([zeile(1)]))
+    stelleGespraech([agent('a1')])
+    await nachfragen()
+    expect(leiste(dokument)).toEqual(['Aufgabe', '[Gespräch]'])
+    expect(dokument.activeElement === feld()).toBe(true)
+  })
+
+  test('dort öffnet Zurückholen die Aufgabe, wenn niemand im Gespräch schreibt', async () => {
+    const { api, druecken, seite: dokument, stelle } = await seite({
+      kurse: kurs([], { geloescht: [{ task_id: id(5), titel: 'Titel 5', fassung: 3 }] }), breite: MITTEL,
+    })
+    api.statt(`POST ${WEG.slice(4)}/aufgaben/${id(5)}/zurueckholen`, () => { stelle(kurs([zeile(5)])); return Response.json({ fassung: 4 }) })
+    await druecken('Zurückholen')
+    expect(leiste(dokument)).toEqual(['[Aufgabe]', 'Gespräch'])
+    expect(dokument.activeElement?.id).toBe('kursseite-aufgabe')
+  })
+
+  test('die Kursleitung hat weder Spalte noch Reiter, und gefragt wird nicht danach', async () => {
+    for (const daten of [kurs([zeile(1)]), kurs([])]) {
+      for (const pixel of [SCHMAL, MITTEL, BREIT]) {
+        const { api, feld, seite: dokument, text } = await seite({ kurse: ohneRechte(daten), breite: pixel })
+        expect(feld() === null).toBe(true)
+        expect(text()).not.toContain('Gespräch')
+        expect(leiste(dokument)).toEqual(pixel === SCHMAL && daten.stand?.kapitel.length ? ['[Aufbau]', 'Aufgabe'] : [])
+        expect(api.aufrufe.filter(({ weg }) => weg.includes('gespraech'))).toEqual([])
+        buehneAbbauen()
+      }
+    }
+  })
+
+  test('ein Klick auf eine Änderung wählt Aufgabe und Fassung; wo sie das Gespräch ablöst, geht die Tastatur mit', async () => {
+    for (const pixel of [SCHMAL, MITTEL, BREIT]) {
+      const { druecken, knopf, rahmen, reiter, seite: dokument } = await seite({
+        kurse: kurs([zeile(1), zeile(2, { fassung: 4 })]), breite: pixel,
+        gespraech: [mensch(fassungGeaendert(2, 3), fassungGeaendert(2, 4), fassungGeaendert(1, 1))],
+        vorbereiten: (api) => {
+          api.statt(wegZu(2), () => Response.json(detail(2, { fassung: 4 })))
+          api.statt(wegZu(2, 3), () => Response.json(detail(2, { fassung: 3, neueste: 4 })))
+        },
+      })
+      const imGespraech = async (name: string) => {
+        if (pixel !== BREIT) await druecken(reiter('Gespräch'))
+        const ziel = knopf(name)
+        await druecken(ziel)
+        expect(flaechen(dokument).Aufgabe).toBe(true)
+        expect(dokument.activeElement === (pixel === BREIT ? ziel : reiter('Aufgabe'))).toBe(true)
+      }
+      await imGespraech('Aufgabe 2 · Fassung 3')
+      expect(adresse.geschoben.at(-1)).toBe(`?aufgabe=${id(2)}&fassung=3`)
+      expect(rahmen()?.getAttribute('src')).toBe(link(2, 3))
+      // The same again changes nothing in the address, but the task opens.
+      await imGespraech('Aufgabe 2 · Fassung 3')
+      expect(adresse.geschoben.length).toBe(1)
+      // The newest is the one without a number, as in the list of versions.
+      await imGespraech('Aufgabe 2 · Fassung 4')
+      expect(adresse.geschoben.at(-1)).toBe(`?aufgabe=${id(2)}`)
+      buehneAbbauen()
+      adresse.geschoben = []
+    }
+  })
+
+  test('auch, wenn der Kurs gerade keine Aufgabe zeigt', async () => {
+    const { druecken, reiter, seite: dokument, tafel } = await seite({
+      kurse: kurs([], { geloescht: [{ task_id: id(1), titel: 'Titel 1', fassung: 1 }] }), breite: SCHMAL,
+      gespraech: [mensch({ art: 'geloescht', task_id: id(1), fassung: null })],
+      vorbereiten: (api) => api.statt(wegZu(1), () => Response.json(detail(1, { geloescht: true, nummer: null, ansicht_url: null }))),
+    })
+    await druecken(reiter('Gespräch'))
+    await druecken('Aufgabe gelöscht')
+    expect(adresse.geschoben).toEqual([`?aufgabe=${id(1)}`])
+    expect(leiste(dokument)).toEqual(['Aufbau', '[Aufgabe]', 'Gespräch'])
+    expect(dokument.activeElement === reiter('Aufgabe')).toBe(true)
+    expect(tafel()).toContain('Diese Aufgabe ist gelöscht.')
+  })
+
+  test('eine Aufgabe, die nicht im Aufbau steht, ist im Gespräch nicht gemeint', async () => {
+    const { aufgabe, druecken, text } = await seite({
+      kurse: kurs([zeile(2)], { geloescht: [{ task_id: id(1), titel: 'Titel 1', fassung: 1 }] }), suche: `?aufgabe=${id(1)}`, breite: BREIT,
+      vorbereiten: (api) => api.statt(wegZu(1), () => Response.json(detail(1, { geloescht: true, nummer: null, ansicht_url: null }))),
+    })
+    expect(text()).toContain('Zum ganzen Kurs')
+    expect(text()).not.toContain('Zu Aufgabe')
+    await druecken(aufgabe(2))
+    expect(text()).toContain('Zu Aufgabe 2 · Titel 2')
+  })
+
+  test('kommt über das Gespräch eine neuere Fassung, bleibt die ältere gewählt und sagt es', async () => {
+    const { nachfragen, rahmen, stelle, stelleGespraech, tafel, api } = await seite({
+      kurse: kurs([zeile(1, { fassung: 4 })]), suche: `?aufgabe=${id(1)}&fassung=2`, breite: BREIT,
+      vorbereiten: (dienste) => dienste.statt(wegZu(1, 2), () => Response.json(detail(1, { fassung: 2, neueste: 4 }))),
+    })
+    expect(tafel()).toContain('Sie sehen Fassung 2. Aktuell ist Fassung 4.')
+    stelle(kurs([zeile(1, { fassung: 5 })]))
+    api.statt(wegZu(1, 2), () => Response.json(detail(1, { fassung: 2, neueste: 5 })))
+    stelleGespraech([mensch(fassungGeaendert(1, 5)), agent('a1')])
+    await nachfragen()
+    expect(tafel()).toContain('Sie sehen Fassung 2. Aktuell ist Fassung 5.')
+    expect(rahmen()?.getAttribute('src')).toBe(link(1, 2))
+    expect(adresse.geschoben).toEqual([])
+  })
+
+  test('am Reiter steht mit Zeichen und Text, dass eine neue Antwort da ist, bis er aufgeht', async () => {
+    const { druecken, nachfragen, reiter, seite: dokument, stelleGespraech } = await seite({ breite: SCHMAL, gespraech: [mensch(), agent('a1')] })
+    const ANGESAGT = 'Neue Antwort im Gespräch.'
+    expect(reiter('Gespräch')).toBeDefined()
+
+    // A message of somebody else is no answer.
+    stelleGespraech([mensch(), agent('a1'), { ...mensch(), id: 'm2' }])
+    await nachfragen()
+    expect(reiter('Gespräch')).toBeDefined()
+
+    stelleGespraech([mensch(), agent('a1'), agent('a2')])
+    await nachfragen()
+    expect(reiter(NEU)?.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true')
+    expect(angesagt(dokument)).toContain(ANGESAGT)
+    await druecken(reiter('Aufgabe'))
+    expect(reiter(NEU)).toBeDefined()
+
+    await druecken(reiter(NEU))
+    expect(reiter('Gespräch')).toBeDefined()
+    expect(angesagt(dokument)).not.toContain(ANGESAGT)
+    // What comes in while it is open has been seen.
+    stelleGespraech([agent('a2'), agent('a3')])
+    await nachfragen()
+    await druecken(reiter('Aufbau'))
+    expect(reiter('Gespräch')).toBeDefined()
+  })
+
+  test('auf der breiten Seite ist nichts neu, auch nicht, wenn sie danach schmal wird', async () => {
+    const { breite, nachfragen, reiter, stelleGespraech } = await seite({ breite: SCHMAL })
+    await breite(BREIT)
+    stelleGespraech([agent('a1')])
+    await nachfragen()
+    await breite(SCHMAL)
+    expect(reiter('Gespräch')).toBeDefined()
+
+    stelleGespraech([agent('a1'), agent('a2')])
+    await nachfragen()
+    expect(reiter(NEU)).toBeDefined()
+    await breite(BREIT)
+    await breite(SCHMAL)
+    expect(reiter('Gespräch')).toBeDefined()
+  })
+
+  test('eine Auswahl im Aufbau löst daneben das Gespräch ab, die Tastatur bleibt in der Liste', async () => {
+    const { aufgabe, druecken, reiter, seite: dokument } = await seite({ breite: MITTEL })
+    // The second time it is the task that is chosen already.
+    for (let mal = 0; mal < 2; mal += 1) {
+      await druecken(reiter('Gespräch'))
+      await druecken(aufgabe(2))
+      expect(leiste(dokument)).toEqual(['[Aufgabe]', 'Gespräch'])
+      expect(dokument.activeElement === aufgabe(2)).toBe(true)
+    }
+  })
+
+  test('hat der Agent die Aufgabe inzwischen gelöscht, holt eine alte Fassung sie nicht still zurück: der Konflikt steht da', async () => {
+    const holen = `POST ${WEG.slice(4)}/aufgaben/${id(1)}/zurueckholen`
+    const { api, dialog, druecken, knopf, stelle, tafel, text } = await seite({
+      kurse: kurs([zeile(1, { fassung: 4 }), zeile(2)]), suche: `?aufgabe=${id(1)}&fassung=2`, breite: BREIT,
+      vorbereiten: (dienste) => dienste.statt(wegZu(1, 2), () => Response.json(detail(1, { fassung: 2, neueste: 4 }))),
+    })
+    api.statt(holen, () => {
+      stelle(kurs([zeile(2)], { geloescht: [{ task_id: id(1), titel: 'Titel 1', fassung: 4 }] }))
+      api.statt(wegZu(1), () => Response.json(detail(1, { geloescht: true, nummer: null, ansicht_url: null, fassung: 4 })))
+      return Response.json({ detail: { code: 'konflikt', neueste: 4 } }, { status: 409 })
+    })
+    await druecken('Zu dieser Fassung zurück')
+    await druecken(knopf('Zurückholen', dialog()))
+    expect(api.geaendert()).toEqual([{ weg: holen, body: { number: 2, based_on: 4, geloescht: false } }])
+    expect(tafel()).toContain('Die Aufgabe wurde inzwischen geändert. Sie sehen jetzt den neuesten Stand.')
+    expect(tafel()).toContain('Diese Aufgabe ist gelöscht.')
+    expect(knopf('Erneut versuchen')).toBeUndefined()
+    expect(text()).toContain('Gelöschte Aufgaben (1)')
+  })
+
+  test('wer während des Zurückholens im Gespräch schreibt, bleibt dort, und die Nachricht bleibt bei ihrer Aufgabe', async () => {
+    const weg = [{ task_id: id(5), titel: 'Titel 5', fassung: 3 }]
+    for (const [pixel, zeilen, vorherOffen] of [
+      [SCHMAL, [zeile(1)], false], [MITTEL, [zeile(1)], true], [BREIT, [zeile(1)], null], [MITTEL, [], null], [BREIT, [], null],
+    ] as const) {
+      let weiter: (_antwort: Response) => void = () => undefined
+      const { api, druecken, feld, reiter, ruhe, seite: dokument, stelle, text, tippen } =
+        await seite({ kurse: kurs([...zeilen], { geloescht: weg }), breite: pixel })
+      api.statt(`POST ${WEG.slice(4)}/aufgaben/${id(5)}/zurueckholen`, () => new Promise<Response>((fertig) => { weiter = fertig }))
+      if (vorherOffen) await druecken(reiter('Gespräch'))
+      await druecken('Zurückholen')
+      if (vorherOffen === false) await druecken(reiter('Gespräch'))
+      await tippen('Ein halber Satz')
+      await act(async () => feld()?.focus())
+      stelle(kurs([...zeilen, zeile(5, { nummer: zeilen.length + 1, fassung: 4 })]))
+      await act(async () => weiter(Response.json({ fassung: 4 })))
+      await ruhe()
+      expect(flaechen(dokument).Gespräch).toBe(true)
+      expect(dokument.activeElement === feld()).toBe(true)
+      expect(adresse.geschoben).toEqual([])
+      expect(bezug(dokument)).toBe(zeilen.length ? 'Zu Aufgabe 1 · Titel 1' : 'Zum ganzen Kurs')
+      expect(text()).toContain('Titel 5')
+      buehneAbbauen()
+    }
+  })
+
+  test('ohne Aufgabe in der Adresse bleibt die gezeigte gewählt, auch wenn der Agent davor eine anlegt', async () => {
+    const { aufgabe, nachfragen, rahmen, seite: dokument, stelle, stelleGespraech, tippen, zurueck } = await seite({ breite: BREIT })
+    await tippen('Ein halber Satz')
+    stelle(kurs([zeile(3, { nummer: 1 }), zeile(1, { nummer: 2 }), zeile(2, { nummer: 3 })]))
+    stelleGespraech([agent('a1')])
+    await nachfragen()
+    expect(aufgabe(1)?.getAttribute('aria-current')).toBe('true')
+    expect(rahmen()?.getAttribute('src')).toBe(link(1, 1))
+    expect(bezug(dokument)).toBe('Zu Aufgabe 2 · Titel 1')
+    expect(adresse.geschoben).toEqual([])
+    // Going back to an address without a task leads to the same one.
+    await zurueck(`?aufgabe=${id(2)}`)
+    expect(bezug(dokument)).toBe('Zu Aufgabe 3 · Titel 2')
+    await zurueck('')
+    expect(rahmen()?.getAttribute('src')).toBe(link(1, 1))
+    expect(bezug(dokument)).toBe('Zu Aufgabe 2 · Titel 1')
+  })
+
+  test('gibt es sie nicht mehr, steht die erste da, aber eine Nachricht meint sie erst, wenn jemand sie wählt', async () => {
+    const { aufgabe, druecken, nachfragen, rahmen, seite: dokument, stelle, stelleGespraech } = await seite({ breite: BREIT })
+    expect(bezug(dokument)).toBe('Zu Aufgabe 1 · Titel 1')
+    stelle(kurs([zeile(2, { nummer: 1 })], { geloescht: [{ task_id: id(1), titel: 'Titel 1', fassung: 1 }] }))
+    stelleGespraech([agent('a1')])
+    await nachfragen()
+    expect(rahmen()?.getAttribute('src')).toBe(link(2, 1))
+    expect(bezug(dokument)).toBe('Zum ganzen Kurs')
+    await druecken(aufgabe(2))
+    expect(bezug(dokument)).toBe('Zu Aufgabe 1 · Titel 2')
+  })
+
+  test('die erste Aufgabe eines leeren Kurses übernimmt die angefangene Nachricht nicht', async () => {
+    const { api, aufgabe, druecken, nachfragen, seite: dokument, stelle, stelleGespraech, tippen } = await seite({ kurse: kurs([]), breite: BREIT })
+    const senden = `POST ${GESPRAECH.slice(4)}/nachrichten`
+    api.statt(senden, () => Response.json({ runde_id: 'r2' }, { status: 201 }))
+    await tippen('Und dann noch zwei')
+    stelle(kurs([zeile(1)]))
+    stelleGespraech([agent('a1')])
+    await nachfragen()
+    expect(aufgabe(1)?.getAttribute('aria-current')).toBe('true')
+    expect(bezug(dokument)).toBe('Zum ganzen Kurs')
+    await druecken('Senden')
+    // The one that is shown already can be chosen as well.
+    await druecken(aufgabe(1))
+    expect(bezug(dokument)).toBe('Zu Aufgabe 1 · Titel 1')
+    await tippen('Diese leichter')
+    await druecken('Senden')
+    expect(api.geaendert().map(({ body }) => (body as { task_id: string | null }).task_id)).toEqual([null, id(1)])
+  })
+
+  test('am Reiter steht „Fehler“, wenn eine Runde so endet; eine Bildauswahl zählt wie eine Antwort', async () => {
+    const mitRunde = (state: Runde['state'], runde = 'r1'): Nachricht => ({
+      id: `m-${runde}`, art: 'mensch', text: 'Bitte', created_at, task_id: null, bilder: [],
+      runde: { id: runde, state, fehler: state === 'fehler' ? 'modell_fehler' : null, weiter_ab: null, aenderungen: [] },
+    })
+    const auswahl: Nachricht = { id: 'w1', art: 'bildauswahl', created_at, task_id: id(1), gewaehlt: null, treffer: [] }
+    const FEHLER = 'Gespräch Fehler'
+    for (const [vorher, nachher, name, ansage] of [
+      [[mitRunde('laeuft')], [mitRunde('fehler')], FEHLER, 'Fehler im Gespräch.'],
+      [[mitRunde('laeuft')], [mitRunde('abgebrochen')], FEHLER, 'Fehler im Gespräch.'],
+      // The error is what somebody has to see, whatever else has come.
+      [[mitRunde('laeuft')], [mitRunde('fehler'), agent('a1')], FEHLER, 'Fehler im Gespräch.'],
+      [[], [auswahl], NEU, 'Neue Antwort im Gespräch.'],
+      // Stopped by hand, or finished: no news.
+      [[mitRunde('laeuft')], [mitRunde('gestoppt')], 'Gespräch', null],
+      [[mitRunde('laeuft')], [mitRunde('fertig')], 'Gespräch', null],
+      // Known since the page was opened.
+      [[mitRunde('fehler')], [mitRunde('fehler'), mitRunde('wartet', 'r2')], 'Gespräch', null],
+    ] as Array<[Nachricht[], Nachricht[], string, string | null]>) {
+      const { druecken, nachfragen, reiter, seite: dokument, stelleGespraech } = await seite({ breite: SCHMAL, gespraech: vorher })
+      expect(reiter('Gespräch')).toBeDefined()
+      stelleGespraech(nachher)
+      await nachfragen()
+      expect(reiter(name)).toBeDefined()
+      const angesagtes = angesagt(dokument).filter((satz) => satz?.endsWith('im Gespräch.'))
+      expect(angesagtes).toEqual(ansage === null ? [] : [ansage])
+      if (ansage !== null) expect(reiter(name)?.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true')
+
+      // An answer after it does not cover the error up; once seen, it is gone, also when the history goes on without news.
+      stelleGespraech([...nachher, agent('a9')])
+      await nachfragen()
+      expect(reiter(name === FEHLER ? FEHLER : NEU)).toBeDefined()
+      await druecken(reiter(name === FEHLER ? FEHLER : NEU))
+      await druecken(reiter('Aufbau'))
+      stelleGespraech([...nachher, agent('a9'), mitRunde('wartet', 'r9')])
+      await nachfragen()
+      expect(reiter('Gespräch')).toBeDefined()
+      buehneAbbauen()
+    }
+  })
+
+  test('ein anderer Kurs beginnt von vorn: Reiter, Bezug und Meldung des vorigen gelten nicht mehr', async () => {
+    const { druecken, kursWechseln, reiter, seite: dokument, text } = await seite({ breite: SCHMAL })
+    await druecken(reiter('Gespräch'))
+    expect(leiste(dokument)).toEqual(['Aufbau', 'Aufgabe', '[Gespräch]'])
+    await kursWechseln('33333333-3333-4333-8333-333333333333', kurs([zeile(3, { nummer: 1 })], { titel: 'Statistik' }))
+    expect(text()).toContain('Statistik')
+    expect(leiste(dokument)).toEqual(['[Aufbau]', 'Aufgabe', 'Gespräch'])
+    expect(bezug(dokument)).toBe('Zu Aufgabe 1 · Titel 3')
+  })
+
+  test('wer im Gespräch schreibt, bleibt dort, wenn die Seite schmaler wird', async () => {
+    for (const pixel of [MITTEL, SCHMAL]) {
+      const { breite, feld, seite: dokument } = await seite({ breite: SCHMAL })
+      await breite(BREIT)
+      await act(async () => feld()?.focus())
+      await breite(pixel)
+      expect(flaechen(dokument).Gespräch).toBe(true)
+      expect(leiste(dokument)).toContain('[Gespräch]')
+      expect(dokument.activeElement === feld()).toBe(true)
+      buehneAbbauen()
+    }
   })
 })
 

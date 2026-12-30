@@ -63,6 +63,8 @@ describe('Wege der Kursseite', () => {
       [() => aufgabeLaden(KURS, AUFGABE, 2, 'zugang'), aufgabe, 200, `GET ${WEG}/aufgaben/${AUFGABE}?fassung=2`, undefined, aufgabe],
       [() => zurueckholen(KURS, AUFGABE, 1, 3, 'zugang'), { fassung: 4 }, 200,
         `POST ${WEG}/aufgaben/${AUFGABE}/zurueckholen`, { number: 1, based_on: 3 }, 4],
+      [() => zurueckholen(KURS, AUFGABE, 1, 3, 'zugang', true), { fassung: 4 }, 200,
+        `POST ${WEG}/aufgaben/${AUFGABE}/zurueckholen`, { number: 1, based_on: 3, geloescht: true }, 4],
       [() => zurueckholen(KURS, AUFGABE, null, null, 'zugang'), { fassung: null }, 200,
         `POST ${WEG}/aufgaben/${AUFGABE}/zurueckholen`, { number: null, based_on: null }, null],
       [() => fachSetzen(KURS, 'mathe', 'zugang'), stand, 200, `PUT ${WEG}/fach`, { fach: 'mathe' }, stand],

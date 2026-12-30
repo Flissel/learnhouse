@@ -1,5 +1,5 @@
 import { getAPIUrl } from '@services/config/config'
-import { reportExpiredSession, RequestBodyWithAuthHeader, secureFetch } from '@services/utils/ts/requests'
+import { reportExpiredSession, RequestBodyFormWithAuthHeader, RequestBodyWithAuthHeader, secureFetch } from '@services/utils/ts/requests'
 
 /**
  * Lernfläche Teil B: course overview, invitation links, groups and people.
@@ -234,18 +234,10 @@ export function fehlerText(status: number, body: unknown): string {
   return ALLGEMEINER_FEHLER
 }
 
-export async function anfrage(
-  pfad: string,
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
-  accessToken: string | undefined,
-  body?: unknown,
-): Promise<unknown> {
+async function abschicken(pfad: string, optionen: RequestInit): Promise<unknown> {
   let response: Response
   try {
-    response = await secureFetch(
-      `${getAPIUrl()}learning/${pfad}`,
-      RequestBodyWithAuthHeader(method, body ?? null, null, accessToken),
-    )
+    response = await secureFetch(`${getAPIUrl()}learning/${pfad}`, optionen)
   } catch {
     throw new LernFehler(0, ALLGEMEINER_FEHLER)
   }
@@ -254,6 +246,20 @@ export async function anfrage(
   reportExpiredSession(response.status)
   if (!response.ok) throw new LernFehler(response.status, fehlerText(response.status, data), data)
   return data
+}
+
+export async function anfrage(
+  pfad: string,
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+  accessToken: string | undefined,
+  body?: unknown,
+): Promise<unknown> {
+  return abschicken(pfad, RequestBodyWithAuthHeader(method, body ?? null, null, accessToken))
+}
+
+/** Sends a file as it is, not as JSON; `fetch` names its type from the file. */
+export async function bytesSenden(pfad: string, datei: Blob, accessToken: string): Promise<unknown> {
+  return abschicken(pfad, RequestBodyFormWithAuthHeader('POST', datei, null, accessToken))
 }
 
 export function istString(value: unknown): value is string {
