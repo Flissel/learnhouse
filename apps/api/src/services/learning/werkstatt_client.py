@@ -33,15 +33,17 @@ _KONFLIKT = "konflikt"
 _BEKANNT = {
     404: frozenset({
         KURS_UNBEKANNT, "aufgabe_unbekannt", "fassung_unbekannt", "nicht_veroeffentlicht", "runde_unbekannt",
-        "auswahl_unbekannt",
+        "auswahl_unbekannt", "freigabe_unbekannt",
     }),
     409: frozenset({
         _KONFLIKT, "schon_uebernommen", "wird_gebaut", "zu_viele_wartend", "runde_offen",
-        "runde_nicht_wiederholbar", "schon_gewaehlt",
+        "runde_nicht_wiederholbar", "schon_gewaehlt", "freigabe_ueberholt", "freigabe_abgelaufen",
+        "freigabe_gleichzeitig",
     }),
     413: frozenset({ZU_GROSS}),
-    422: frozenset({"rechte_fehlen", "bild_unbekannt", KEIN_BILD, "zu_viele_punkte"}),
+    422: frozenset({"rechte_fehlen", "bild_unbekannt", KEIN_BILD, "zu_viele_punkte", "learnhouse_abgelehnt"}),
     502: frozenset({"entwurf_nicht_lesbar"}),
+    503: frozenset({"pruefung_nicht_moeglich"}),
 }
 
 BESTAND_TIMEOUT_S = 3.0

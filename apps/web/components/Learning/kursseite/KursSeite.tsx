@@ -18,6 +18,7 @@ import Aufbau from './Aufbau'
 import AufgabeAnsicht from './AufgabeAnsicht'
 import FachWahl from './FachWahl'
 import Flaechen from './Flaechen'
+import Freigabe from './Freigabe'
 import type { NeuesArt } from './gespraech/Ansage'
 import Gespraech from './gespraech/Gespraech'
 import { TEILE, useReiter } from './reiter'
@@ -158,8 +159,15 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
     courseUuid, taskId, auswahl.fassung, stand.fach, [zeile?.fassung, zeile?.zustand, stand.quellen_bereit].join(),
   )
 
+  // The release takes the place of the task until one is chosen, also by going back in the browser.
+  const [freigabeOffen, setFreigabeOffen] = useState(false)
+  const [zuletzt, setZuletzt] = useState(auswahl.adresse)
+  if (auswahl.adresse !== zuletzt) setZuletzt(auswahl.adresse)
+  if (freigabeOffen && (auswahl.adresse !== zuletzt || !darfAendern)) setFreigabeOffen(false)
+
+  // An open release stays when the last task goes: how it ended is said there.
   const ansicht = useReiter(auswahl.taskId, TEILE.filter((teil) => (
-    teil === 'aufbau' || (teil === 'aufgabe' ? taskId !== null : darfAendern)
+    teil === 'aufbau' || (teil === 'aufgabe' ? taskId !== null || freigabeOffen : darfAendern)
   )))
   const aufgabeReiter = useRef<HTMLButtonElement>(null)
   const gespraechFlaeche = useRef<HTMLDivElement>(null)
@@ -170,28 +178,44 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
   const neuesMelden = useCallback((art: NeuesArt) => setNeues((alt) => (alt === 'fehler' ? alt : art)), [])
   const kursKopf = useRef<HTMLHeadingElement>(null)
   const aufgabeKopf = useRef<HTMLHeadingElement>(null)
+  const freigabeKopf = useRef<HTMLHeadingElement>(null)
+  const freigabeKnopf = useRef<HTMLButtonElement>(null)
   const nachherRetten = useFokusRetter()
   // The button that took the course over went with its page.
   useEffect(() => { if (ebenUebernommen) fokusRetten(kursKopf.current) }, [ebenUebernommen])
+  // Whoever was in the release when it closed goes on at the task, or at the outline if that is what is there now.
+  const warOffen = useRef(false)
+  useEffect(() => {
+    if (warOffen.current && !freigabeOffen) {
+      const beiDerAufgabe = ansicht.reiter.length ? aufgabeReiter : aufgabeKopf
+      fokusRetten((ansicht.sichtbar('aufgabe') ? beiDerAufgabe : freigabeKnopf).current ?? kursKopf.current)
+    }
+    warOffen.current = freigabeOffen
+  })
 
   const {
     aendern, laeuft, fehler, fehlerLeeren, standLaden, standJetzt, standEintragen, fassungenVergessen,
   } = useKursAenderung<Aenderung>(courseUuid)
   const [meldung, setMeldung] = useState<{ taskId: string; text: string } | null>(null)
   // A change may take a minute: what counts then is the choice of that moment.
-  const jetzt = useRef({ ...auswahl, ansicht })
-  useEffect(() => { jetzt.current = { ...auswahl, ansicht } })
+  const jetzt = useRef({ ...auswahl, ansicht, freigabeOffen })
+  useEffect(() => { jetzt.current = { ...auswahl, ansicht, freigabeOffen } })
 
   /** Brings back a version or a deleted task and shows it, unless something else has been chosen meanwhile. */
   async function zurueck(was: Extract<Aenderung, { taskId: string }>, knopf?: HTMLElement) {
     const { taskId: ziel, nummer, neueste, art } = was
     const vorher = jetzt.current
     setMeldung(null)
+    // A locked button may lose the focus by itself: whether somebody has gone elsewhere shows only in what gets it.
+    let fokusBlieb = true
+    const weitergegangen = ({ target }: FocusEvent) => { fokusBlieb = target === knopf }
+    document.addEventListener('focusin', weitergegangen)
     const ergebnis = await aendern(was, async (zugang) => {
       const neu = await zurueckholen(courseUuid, ziel, nummer, neueste, zugang, art === 'geloeschte')
       await standLaden()
       return neu
     })
+    document.removeEventListener('focusin', weitergegangen)
     if (!ergebnis) return
     const gelungen = 'wert' in ergebnis
     const code = gelungen ? null : fehlerCode(ergebnis.grund)
@@ -204,13 +228,16 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
     // Whoever has gone to the conversation meanwhile, or is writing there, is not taken away from it.
     const imGespraech = jetzt.current.ansicht.sichtbar('gespraech')
       && (!vorher.ansicht.sichtbar('gespraech') || gespraechFlaeche.current?.contains(document.activeElement))
-    const unveraendert = jetzt.current.taskId === vorher.taskId && jetzt.current.fassung === vorher.fassung && !imGespraech
+    // An open release is closed by nobody but the person: a release may be on its way there.
+    const unveraendert = jetzt.current.taskId === vorher.taskId && jetzt.current.fassung === vorher.fassung
+      && !jetzt.current.freigabeOffen && !imGespraech
     const hin = gelungen || (art === 'fassung' && (code === 'konflikt' || code === 'fassung_unbekannt'))
     if (hin && unveraendert) {
       jetzt.current.waehlen(ziel)
       ansicht.oeffnen('aufgabe')
     }
-    if (art === 'geloeschte') {
+    // In an open release the focus may be at a button that is locked for now, and that is where it belongs.
+    if (art === 'geloeschte' && (fokusBlieb || !jetzt.current.freigabeOffen)) {
       // Its button goes when somebody else was faster, too.
       const nochDa = standJetzt()?.geloescht.some((aufgabe) => aufgabe.task_id === ziel)
       nachherRetten(() => (
@@ -227,9 +254,12 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
   }
 
   function zeigen(naechste: string, fassung: number | null = null) {
-    // What is about another task waits there until it has been seen.
-    if (meldung?.taskId === taskId) setMeldung(null)
-    if (fehler && 'taskId' in fehler.was && (fehler.was.art === 'geloeschte' || fehler.was.taskId === taskId)) fehlerLeeren()
+    // Also for the task that is chosen already, which leaves the address as it is.
+    setFreigabeOffen(false)
+    // What is about another task, or about one behind the release, waits there until it has been seen.
+    const hier = freigabeOffen ? null : taskId
+    if (meldung?.taskId === hier) setMeldung(null)
+    if (fehler && 'taskId' in fehler.was && (fehler.was.art === 'geloeschte' || fehler.was.taskId === hier)) fehlerLeeren()
     auswahl.waehlen(naechste, fassung)
   }
 
@@ -240,14 +270,27 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
     if (ansicht.reiter.includes('aufbau')) aufgabeReiter.current?.focus()
   }
 
-  /** From a change named in the conversation to the task it is about. */
-  function ausGespraech(ziel: string, fassung: number | null) {
+  /** From a change named in the conversation or in the release to the task it is about. `fassung` null: the newest. */
+  function genannteZeigen(ziel: string, fassung: number | null) {
     const knopf = document.activeElement
     const neueste = aufgaben.find((aufgabe) => aufgabe.task_id === ziel)?.fassung
     zeigen(ziel, fassung === neueste ? null : fassung)
     // Unless there is room for both, the task takes the place of the conversation: focus opens its tab. In a course
     // that shows no task yet, that tab comes with the address.
     if (taskId === null || ansicht.reiter.length) nachherRetten(() => aufgabeReiter.current, knopf instanceof HTMLElement ? knopf : undefined)
+  }
+
+  function freigabeZeigen() {
+    if (!freigabeOffen && ansicht.sichtbar('aufgabe') && meldung?.taskId === taskId) setMeldung(null)
+    setFreigabeOffen(true)
+    ansicht.oeffnen('aufgabe')
+    nachherRetten(() => freigabeKopf.current, freigabeKnopf.current ?? undefined)
+  }
+
+  function freigabeSchliessen() {
+    setFreigabeOffen(false)
+    // On a narrow page the outline is out of sight, and its button with it.
+    nachherRetten(() => (ansicht.sichtbar('aufbau') ? freigabeKnopf : aufgabeReiter).current ?? kursKopf.current)
   }
 
   function nochmal() {
@@ -271,6 +314,7 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
   } : null
   const aufbau = (
     <Aufbau
+      freigabeKnopf={freigabeKnopf}
       geloeschte={{
         gesperrt,
         laeuft: laeuft?.art === 'geloeschte' ? laeuft.taskId : null,
@@ -280,6 +324,7 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
         } : null,
       }}
       gewaehlt={taskId}
+      onFreigabe={darfAendern && aufgaben.length ? freigabeZeigen : null}
       onWaehlen={waehlen}
       stand={stand}
     />
@@ -311,9 +356,27 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
       kopf={gespraechKopf}
       math={stand.fach === 'mathe'}
       nummern={new Map(aufgaben.map(({ task_id, nummer }) => [task_id, nummer]))}
-      onAufgabe={ausGespraech}
+      onAufgabe={genannteZeigen}
       onNeues={neuesMelden}
     />
+  ) : null
+  // Behind the release the task is only hidden: what somebody has tried out in its preview stays.
+  const aufgabenPlatz = aufgabe || freigabeOffen ? (
+    <>
+      <div className={freigabeOffen ? 'hidden' : undefined}>{aufgabe}</div>
+      {freigabeOffen ? (
+        <Freigabe
+          courseUuid={courseUuid}
+          kopf={freigabeKopf}
+          math={stand.fach === 'mathe'}
+          onAufgabe={genannteZeigen}
+          // It says so itself, and has everything asked again.
+          onFreigegeben={() => undefined}
+          onZu={freigabeSchliessen}
+          stand={stand}
+        />
+      ) : null}
+    </>
   ) : null
   return (
     <>
@@ -344,9 +407,10 @@ function Werkstatt({ courseUuid, stand, darfAendern, ebenUebernommen }: {
       <Flaechen
         ansicht={ansicht}
         aufgabeReiter={aufgabeReiter}
+        freigabeOffen={freigabeOffen}
         gespraechFlaeche={gespraechFlaeche}
         neues={neues}
-        teile={{ aufbau, aufgabe, gespraech }}
+        teile={{ aufbau, aufgabe: aufgabenPlatz, gespraech }}
       />
     </>
   )

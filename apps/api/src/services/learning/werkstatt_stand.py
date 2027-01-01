@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid5
 
 from fastapi import HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -61,6 +61,16 @@ class WerkstattStandWrite(_Strict):
     # Formula typesetting in the lesson and task pages; Learning sends it for math courses only.
     # Without it the pages are converted exactly as before (Terminal lessons carry `$env:...`).
     math: bool = False
+    # The course title; without it the course keeps its name.
+    titel: str | None = Field(default=None, min_length=1, max_length=500)
+
+    @field_validator("titel")
+    @classmethod
+    def _titel_not_blank(cls, value: str | None) -> str | None:
+        # Never shortened here: the hash of a release stored earlier covers it as it was sent.
+        if value is not None and not value.strip():
+            raise ValueError("titel must not be blank")
+        return value
 
 
 class WerkstattStandRead(_Strict):
@@ -105,13 +115,15 @@ def _key_of(activity: Activity) -> str | None:
 
 
 def _body_hash(payload: WerkstattStandWrite) -> str:
-    """Canonical hash of the request; an empty `entfernen` and a false `math` are left out, so a
-    body without the field and one with its default are the same release."""
+    """Canonical hash of the request; an empty `entfernen`, a false `math` and a missing `titel`
+    are left out, so a body without the field and one with its default are the same release."""
     body = payload.model_dump(mode="json")
     if not body["entfernen"]:
         del body["entfernen"]
     if not body["math"]:
         del body["math"]
+    if body["titel"] is None:
+        del body["titel"]
     return hashlib.sha256(
         json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     ).hexdigest()
@@ -183,6 +195,10 @@ async def _apply(
     # Removed (`entfernen`) activities are handled below and stay unpublished.
     if not course.published:
         course.published = True
+        course.update_date = now
+        db_session.add(course)
+    if payload.titel is not None and payload.titel != course.name:
+        course.name = payload.titel
         course.update_date = now
         db_session.add(course)
     published = True

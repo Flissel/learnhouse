@@ -176,14 +176,17 @@ class LeerRead(_Antwort):
     pass
 
 
-async def _fragen[A: _Antwort](kurs: _Werkstatt, form: type[A], method: str, pfad: str = "", **angaben: Any) -> A:
-    antwort = await kurs.weiterleiten(method, f"/gespraech{pfad}", **angaben)
+def _als[A: _Antwort](form: type[A], antwort: Any) -> A:
     try:
         return form.model_validate(antwort)
     except ValidationError as fehler:
         stellen = [".".join(map(str, f["loc"])) for f in fehler.errors(include_input=False, include_context=False)]
         logger.warning("werkstatt answer not usable as %s: %s", form.__name__, ", ".join(stellen[:5]))
         raise _fehler(WerkstattFehler(status.HTTP_502_BAD_GATEWAY, ANTWORT_UNGUELTIG)) from None
+
+
+async def _fragen[A: _Antwort](kurs: _Werkstatt, form: type[A], method: str, pfad: str = "", **angaben: Any) -> A:
+    return _als(form, await kurs.weiterleiten(method, f"/gespraech{pfad}", **angaben))
 
 
 async def _bild(request: Request) -> tuple[bytes, str]:

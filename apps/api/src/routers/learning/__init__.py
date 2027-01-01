@@ -8,6 +8,7 @@ def mount_local_learning_bootstrap(target_router: APIRouter) -> bool:
         return False
 
     from src.routers.learning import bootstrap
+    from src.routers.learning import freigabe
     from src.routers.learning import gespraech
     from src.routers.learning import kursseite
     from src.routers.learning import kursverwaltung
@@ -47,6 +48,11 @@ def mount_local_learning_bootstrap(target_router: APIRouter) -> bool:
     )
     target_router.include_router(
         gespraech.router,
+        prefix="/learning",
+        tags=["learning"],
+    )
+    target_router.include_router(
+        freigabe.router,
         prefix="/learning",
         tags=["learning"],
     )

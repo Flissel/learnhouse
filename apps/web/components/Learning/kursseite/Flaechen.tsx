@@ -11,7 +11,7 @@ const NEUES: Record<NeuesArt, { Bild: LucideIcon; farbe: string; text: string }>
   fehler: { Bild: CircleX, farbe: 'text-red-700', text: 'Fehler' },
 }
 const reiterKnopf =
-  'min-h-11 min-w-0 flex-1 flex-col px-1 text-gray-600 focus-visible:ring-[#0E6B5C] data-[state=active]:bg-white data-[state=active]:text-gray-900 sm:px-3'
+  'min-h-11 scroll-mt-24 min-w-0 flex-1 flex-col px-1 text-gray-600 focus-visible:ring-[#0E6B5C] data-[state=active]:bg-white data-[state=active]:text-gray-900 sm:px-3'
 const zweiSpalten = 'lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]'
 /** What stays in view next to a long task. */
 const haftet = 'lg:sticky lg:top-20'
@@ -20,11 +20,13 @@ const haftet = 'lg:sticky lg:top-20'
  * The parts of the course page, next to each other or one at a time. A part that has no room is hidden and never
  * taken out: with it would go what somebody has typed, attached or tried out there.
  */
-export default function Flaechen({ teile, ansicht, aufgabeReiter, gespraechFlaeche, neues }: {
+export default function Flaechen({ teile, ansicht, aufgabeReiter, freigabeOffen, gespraechFlaeche, neues }: {
   /** null: this course has no such part, or not for this person. */
   teile: Record<Teil, ReactNode>
   ansicht: ReturnType<typeof useReiter>
   aufgabeReiter: RefObject<HTMLButtonElement | null>
+  /** The release has the place of the task. */
+  freigabeOffen: boolean
   gespraechFlaeche: RefObject<HTMLDivElement | null>
   /** What has come in the conversation since somebody last looked. */
   neues: NeuesArt | null
@@ -51,7 +53,7 @@ export default function Flaechen({ teile, ansicht, aufgabeReiter, gespraechFlaec
             ref={teil === 'aufgabe' ? aufgabeReiter : undefined}
             value={teil}
           >
-            {NAME[teil]}
+            {teil === 'aufgabe' && freigabeOffen ? 'Freigabe' : NAME[teil]}
             {teil === 'gespraech' && neues ? <>{' '}<NeuesZeichen art={neues} /></> : null}
           </TabsTrigger>
         ))}

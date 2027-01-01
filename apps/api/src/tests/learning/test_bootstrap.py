@@ -127,8 +127,9 @@ def test_bootstrap_router_is_mounted_only_for_explicit_local_mode(monkeypatch):
     monkeypatch.setenv("LEARNHOUSE_LOCAL_LEARNING_MODE", "true")
     enabled_router = APIRouter()
     assert mount(enabled_router) is True
-    # bootstrap, service, practice, verwaltung, kursverwaltung, kursseite, gespraech
-    assert len(enabled_router.routes) == 7
+    # bootstrap, service, practice, verwaltung, kursverwaltung, kursseite, gespraech,
+    # freigabe
+    assert len(enabled_router.routes) == 8
 
 
 @pytest.mark.asyncio

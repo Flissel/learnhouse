@@ -41,6 +41,7 @@ from src.services.learning.sichtbarkeit import (
     SICHT_BESTIMMTE,
     Sicht,
     sicht_setzen,
+    sicht_von,
     sichten_von,
 )
 from src.services.learning.uebungen import aus_werkstatt
@@ -115,6 +116,19 @@ class KursZeile:
     uebernehmbar: bool = False  # not in the Werkstatt, but she may take it over
 
 
+@dataclass(frozen=True)
+class Sichtbar:
+    """Who sees a course once it is released."""
+
+    sichtbarkeit: str | None
+    kundengruppen: list[str]
+    # Linked groups that are no customers: their members read the course as well. Without any group at all,
+    # every member of the provider does (``_check_usergroup_membership``).
+    weitere_gruppen: list[str]
+    ohne_anmeldung: bool  # LearnHouse's „public“, on a draft too
+    veroeffentlicht: bool
+
+
 async def _bearbeitbare(
     request: Request, db: AsyncSession, akteur_id: int, org_id: int, kurse: list[Course]
 ) -> set[str]:
@@ -178,15 +192,23 @@ async def sichtbare_kurse(
     return [k for k in sichtbar if k.kurs.published or k.darf_bearbeiten or k.darf_einstellen]
 
 
+_IST_KUNDE = UserGroup.description.startswith(DESCRIPTION_PREFIX)
+
+
 async def _kundengruppen(db: AsyncSession, *bedingungen: ColumnElement[bool]) -> dict[str, list[str]]:
     """The names of the customers per ``course_uuid``; ``bedingungen`` narrow down the courses."""
+    return await _gruppen(db, _IST_KUNDE, *bedingungen)
+
+
+async def _gruppen(db: AsyncSession, *bedingungen: ColumnElement[bool]) -> dict[str, list[str]]:
+    """The names of the linked groups per ``course_uuid``; ``bedingungen`` narrow down groups and courses."""
     namen: dict[str, list[str]] = {}
     for uuid, name in (
         await db.execute(
             select(UserGroupResource.resource_uuid, UserGroup.name)
             .join(UserGroup, UserGroup.id == UserGroupResource.usergroup_id)
             .join(Course, Course.course_uuid == UserGroupResource.resource_uuid)
-            .where(UserGroup.description.startswith(DESCRIPTION_PREFIX), *bedingungen)
+            .where(*bedingungen)
             .distinct()
             .order_by(UserGroup.name)
         )
@@ -282,6 +304,20 @@ async def _kurs(db: AsyncSession, course_uuid: str) -> Course:
     if kurs is None:
         raise Verweigert()
     return kurs
+
+
+async def wer_sieht(db: AsyncSession, course_uuid: str) -> Sichtbar:
+    """Who sees this course, as the list has it. Whether the person asking may know is the caller's check."""
+    kurs = await _kurs(db, course_uuid)
+    kunden = await _kundengruppen(db, Course.id == kurs.id)
+    weitere = await _gruppen(db, ~_IST_KUNDE, Course.id == kurs.id)
+    return Sichtbar(
+        sichtbarkeit=await sicht_von(db, int(kurs.id)),
+        kundengruppen=kunden.get(course_uuid, []),
+        weitere_gruppen=weitere.get(course_uuid, []),
+        ohne_anmeldung=bool(kurs.public),
+        veroeffentlicht=bool(kurs.published),
+    )
 
 
 async def _anmeldung_verlangen(db: AsyncSession, course_id: int, akteur_id: int) -> None:

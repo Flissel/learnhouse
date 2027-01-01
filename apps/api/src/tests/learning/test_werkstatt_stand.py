@@ -725,3 +725,126 @@ async def test_bewertungskapitel_uebernimmt_kein_altes_kapitel(db, monkeypatch) 
     assert await keys_in(chapters["C"]) == ["c-1"]
     old = next(a for a in activities.values() if a.extra_metadata.get("werkstatt_key") == "c-1")
     assert old.published is False
+
+
+async def _course_now(db) -> Course:
+    row = await _course_row(db)
+    await db.refresh(row)
+    return row
+
+
+def _titled(expected_revision: int, freigabe_id: str, titel: str) -> dict:
+    body = _stand(expected_revision, freigabe_id, _foundations(_lektion("lesson-authority", "A", "Text.")))
+    return {**body, "titel": titel}
+
+
+@pytest.mark.asyncio
+async def test_titel_wird_zum_kursnamen(db, monkeypatch) -> None:
+    _enable_local_mode(monkeypatch)
+    async with _mounted_learning_client(db) as client:
+        course_id, rev = await _published_course(client)
+        before = (await _course_now(db)).update_date
+        response = await client.put(_url(course_id), headers=H, json=_titled(rev, "f1", "Neuer Titel"))
+    assert response.status_code == 200, response.text
+    course = await _course_now(db)
+    assert course.name == "Neuer Titel"
+    assert course.update_date != before
+
+
+@pytest.mark.asyncio
+async def test_ohne_titel_bleibt_der_kursname(db, monkeypatch) -> None:
+    _enable_local_mode(monkeypatch)
+    async with _mounted_learning_client(db) as client:
+        course_id, rev = await _published_course(client)
+        response = await _put(client, course_id, rev, "f1", _lektion("lesson-authority", "A", "Text."))
+    assert response.status_code == 200, response.text
+    assert (await _course_now(db)).name == "Stand-Ziel"
+
+
+@pytest.mark.asyncio
+async def test_titel_zaehlt_zum_koerper_der_freigabe(db, monkeypatch) -> None:
+    _enable_local_mode(monkeypatch)
+    async with _mounted_learning_client(db) as client:
+        course_id, rev = await _published_course(client)
+        body = _titled(rev, "f1", "Neuer Titel")
+        first = await client.put(_url(course_id), headers=H, json=body)
+        same = await client.put(_url(course_id), headers=H, json=body)
+        other = await client.put(_url(course_id), headers=H, json={**body, "titel": "Anderer Titel"})
+    assert first.status_code == 200, first.text
+    assert same.status_code == 200 and same.json() == first.json()
+    assert other.status_code == 409 and other.json()["detail"] == "freigabe_id_reused"
+    assert (await _course_now(db)).name == "Neuer Titel"
+    state = (await db.execute(select(LearningCourseState))).scalars().one()
+    await db.refresh(state)
+    assert state.revision == rev + 1
+    assert list(state.source_metadata["werkstatt_freigaben"]) == ["f1"]
+
+
+@pytest.mark.asyncio
+async def test_revision_konflikt_laesst_den_kursnamen(db, monkeypatch) -> None:
+    _enable_local_mode(monkeypatch)
+    async with _mounted_learning_client(db) as client:
+        course_id, rev = await _published_course(client)
+        response = await client.put(_url(course_id), headers=H, json=_titled(rev - 1, "f1", "Neuer Titel"))
+    assert response.status_code == 409 and response.json()["detail"] == "revision_conflict"
+    assert (await _course_now(db)).name == "Stand-Ziel"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("titel", ["", "x" * 501])
+async def test_titel_hat_1_bis_500_zeichen(db, monkeypatch, titel) -> None:
+    _enable_local_mode(monkeypatch)
+    async with _mounted_learning_client(db) as client:
+        course_id, rev = await _published_course(client)
+        response = await client.put(_url(course_id), headers=H, json=_titled(rev, "f1", titel))
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "titel"]
+    assert response.json()["detail"][0]["type"].startswith("string_too_")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("titel", [" ", "\t\n", "\u00a0"])
+async def test_titel_nur_aus_leerzeichen_wird_abgelehnt(db, monkeypatch, titel) -> None:
+    _enable_local_mode(monkeypatch)
+    async with _mounted_learning_client(db) as client:
+        course_id, rev = await _published_course(client)
+        response = await client.put(_url(course_id), headers=H, json=_titled(rev, "f1", titel))
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "titel"]
+    assert (await _course_now(db)).name == "Stand-Ziel"
+
+
+def test_titel_wird_nie_gekuerzt() -> None:
+    # A shortened title would change the hash of a release that is stored already.
+    payload = stand_module.WerkstattStandWrite.model_validate(_titled(4, "f1", "  Neuer Titel "))
+    assert payload.titel == "  Neuer Titel "
+
+
+@pytest.mark.asyncio
+async def test_fehler_nach_der_umbenennung_laesst_namen_und_revision(db, monkeypatch) -> None:
+    _enable_local_mode(monkeypatch)
+    names = []
+
+    async def failing(db_session, course, in_payload, now):
+        await db_session.flush()
+        names.append(course.name)
+        raise RuntimeError("erzwungener Fehler")
+
+    async with _mounted_learning_client(db) as client:
+        course_id, rev = await _published_course(client)
+        monkeypatch.setattr(stand_module, "_order_chapters", failing)
+        with pytest.raises(RuntimeError):
+            await client.put(_url(course_id), headers=H, json=_titled(rev, "f1", "Neuer Titel"))
+    assert names == ["Neuer Titel"]
+    assert (await _course_now(db)).name == "Stand-Ziel"
+    state = (await db.execute(select(LearningCourseState))).scalars().one()
+    await db.refresh(state)
+    assert state.revision == rev and "werkstatt_freigaben" not in (state.source_metadata or {})
+
+
+def test_rumpf_ohne_titel_behaelt_seinen_hash() -> None:
+    # Computed with the hash function from before `titel` existed: stored releases must still match.
+    body = _stand(4, "f1", _foundations(_lektion("lesson-authority", "Autoritaet", "Neuer Text.")))
+    fixed = "82a0d80c800a83f1bffff8ecf359c0f76643f5489b3535f08e8e5923b663332a"
+    for payload in (body, {**body, "titel": None}):
+        assert stand_module._body_hash(stand_module.WerkstattStandWrite.model_validate(payload)) == fixed

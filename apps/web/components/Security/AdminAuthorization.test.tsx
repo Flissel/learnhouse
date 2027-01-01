@@ -4,9 +4,12 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import type { UseSessionReturn } from '@components/Contexts/AuthContext'
 import { OrgContext } from '@components/Contexts/OrgContext'
 import { queryKeys } from '@/lib/query/keys'
-import { ort } from '@/tests/navigation'
+import { navigationStellen, ort } from '@/tests/navigation'
 import { A, ABGEMELDET, buehne, buehneAbbauen } from '@/tests/kontobuehne'
 import AdminAuthorization from './AdminAuthorization'
+
+// A file before this one may have put its own navigation in place.
+navigationStellen()
 
 afterEach(() => {
   buehneAbbauen()

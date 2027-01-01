@@ -79,7 +79,7 @@ export default function AufgabeAnsicht({ zeile, fach, zustand, onNeuLaden, kopf,
   return (
     <section aria-labelledby="kursseite-aufgabe" className={`${karte} flex min-w-0 flex-col gap-4`}>
       <header className="min-w-0">
-        <h2 className="relative overflow-x-clip text-lg font-bold tracking-tight [overflow-wrap:anywhere] focus:outline-none" dir="auto" id="kursseite-aufgabe" ref={kopf} tabIndex={-1}>
+        <h2 className="relative scroll-mt-24 overflow-x-clip text-lg font-bold tracking-tight [overflow-wrap:anywhere] focus:outline-none" dir="auto" id="kursseite-aufgabe" ref={kopf} tabIndex={-1}>
           {nummer ? `Aufgabe ${nummer}` : 'Aufgabe'}{titel ? <>: <MathTitle math={math} text={titel} /></> : null}
         </h2>
         <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-gray-600">
